@@ -1,9 +1,5 @@
-onlyBuiltDependencies:
-  - esbuild
-ignoredBuiltDependencies:
-  - onnxruntime-node
-  - protobufjs
-  - sharp
 allowBuilds:
+  esbuild: true
+  workerd: true
   onnxruntime-node: false
   protobufjs: false
