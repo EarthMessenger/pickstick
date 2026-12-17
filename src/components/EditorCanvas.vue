@@ -9,6 +9,7 @@ import {
   watch,
 } from 'vue';
 import {
+  BookmarkPlus,
   Check,
   CopyPlus,
   Eraser,
@@ -38,6 +39,7 @@ import {
   addFilesToLibrary,
   addImageFileToCanvas,
   addTextLayer,
+  canvasDragCollectState,
   editorState,
   fitViewportToArtboard,
   getControlHandleLabel,
@@ -47,9 +49,11 @@ import {
   placeAssetOnCanvas,
   primarySelectedLayer,
   pushHistory,
+  resetCanvasDragCollectState,
   resizeArtboard,
   resolvedTheme,
   RIGHT_SIDEBAR_WIDTH,
+  saveLayersToLibrary,
   showToast,
   syncTextLayerScaleFromBox,
   updateTextLayerMetrics,
@@ -141,6 +145,7 @@ type DragSession =
       origWidth: number;
       origHeight: number;
       origFontSize?: number;
+      origScaleX?: number;
       rotation: number;
       signX: -1 | 0 | 1;
       signY: -1 | 0 | 1;
@@ -162,9 +167,13 @@ type DragSession =
   | {
       kind: 'artboard-edge';
       edge: ArtboardEdge;
-      startWorld: Point;
+      startClientX: number;
+      startClientY: number;
       origW: number;
       origH: number;
+      origPanX: number;
+      origPanY: number;
+      origLayerPositions: Array<{ id: string; x: number; y: number }>;
     }
   | {
       kind: 'marquee';
@@ -402,7 +411,10 @@ watch(
   },
 );
 
-async function executeCutoutExtract(action: 'copy-lib' | 'cut-lib' | 'extract-layer') {
+async function executeCutoutExtract(
+  action: 'copy-lib' | 'cut-lib' | 'extract-layer',
+  targetLibId?: string,
+) {
   const mask = cutoutMask.value;
   const info = getTargetSourceInfo();
   if (!mask || !info || !maskHasSelection(mask)) {
@@ -417,11 +429,13 @@ async function executeCutoutExtract(action: 'copy-lib' | 'cut-lib' | 'extract-la
     return;
   }
 
-  const cutoutName = `抠图_${activeLibrary.value.items.length + 1}`;
+  const lib =
+    (targetLibId ? editorState.libraries.find((l) => l.id === targetLibId) : undefined) ??
+    activeLibrary.value;
+  const cutoutName = `抠图_${lib.items.length + 1}`;
   const cutoutRes = await registerCanvasResource(extracted.canvas, `${cutoutName}.png`);
 
-  // Add to currently active Asset Library
-  const lib = activeLibrary.value;
+  // Add to target Asset Library
   lib.items.unshift({
     id: generateId('asset'),
     name: cutoutName,
@@ -1395,6 +1409,7 @@ function onPointerDown(e: PointerEvent) {
       origWidth: sel.width,
       origHeight: sel.height,
       origFontSize: 'fontSize' in sel ? sel.fontSize : undefined,
+      origScaleX: sel.type === 'text' ? (sel.scaleX ?? 1) : undefined,
       rotation: sel.rotation,
       signX: sx,
       signY: sy,
@@ -1408,9 +1423,13 @@ function onPointerDown(e: PointerEvent) {
     activeSession = {
       kind: 'artboard-edge',
       edge: hitEdge,
-      startWorld: world,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
       origW: editorState.artboard.width,
       origH: editorState.artboard.height,
+      origPanX: editorState.viewport.panX,
+      origPanY: editorState.viewport.panY,
+      origLayerPositions: editorState.layers.map((l) => ({ id: l.id, x: l.x, y: l.y })),
     };
     return;
   }
@@ -1507,6 +1526,43 @@ function onPointerMove(e: PointerEvent) {
     let dx = world.x - session.startWorld.x;
     let dy = world.y - session.startWorld.y;
     if (Math.hypot(dx, dy) > 0.5) session.moved = true;
+
+    // Detect drag-to-collect directly into the left Asset Library sidebar
+    const hitLibDrop = hitTestAssetLibraryPanel(e.clientX, e.clientY);
+    if (hitLibDrop && session.moved) {
+      const draggedLayers = session.initialPositions
+        .map((p) => editorState.layers.find((item) => item.id === p.id))
+        .filter((item): item is EditorLayer => item !== undefined && item.type !== 'mosaic');
+      if (draggedLayers.length > 0) {
+        // Keep layers visually anchored on canvas while collecting a copy into the library
+        for (const init of session.initialPositions) {
+          const l = editorState.layers.find((item) => item.id === init.id);
+          if (l) {
+            l.x = init.x;
+            l.y = init.y;
+          }
+        }
+        if (activeSnapGuides.value.length > 0) {
+          activeSnapGuides.value = [];
+        }
+        canvasDragCollectState.active = true;
+        canvasDragCollectState.overLibrary = true;
+        canvasDragCollectState.targetLibId = hitLibDrop.targetLibId;
+        canvasDragCollectState.count = draggedLayers.length;
+        canvasDragCollectState.label =
+          draggedLayers.length === 1
+            ? draggedLayers[0].name
+            : `${draggedLayers.length} 个元素`;
+        canvasDragCollectState.clientX = e.clientX;
+        canvasDragCollectState.clientY = e.clientY;
+        scheduleRender();
+        return;
+      }
+    }
+
+    if (canvasDragCollectState.active) {
+      resetCanvasDragCollectState();
+    }
 
     if (editorState.snapEnabled && !e.altKey) {
       const movingSet = new Set(session.initialPositions.map((p) => p.id));
@@ -1615,7 +1671,7 @@ function onPointerMove(e: PointerEvent) {
 
     const isCorner = session.signX !== 0 && session.signY !== 0;
     const lockAspect =
-      isCorner && (l.type === 'image' ? !e.shiftKey : e.shiftKey);
+      isCorner && (l.type === 'image' || l.type === 'text' ? !e.shiftKey : e.shiftKey);
 
     if (lockAspect && session.origWidth > 0 && session.origHeight > 0) {
       const ratio = session.origWidth / session.origHeight;
@@ -1661,7 +1717,11 @@ function onPointerMove(e: PointerEvent) {
     l.width = Math.round(newW * 10) / 10;
     l.height = Math.round(newH * 10) / 10;
     if (l.type === 'text') {
-      syncTextLayerScaleFromBox(l);
+      if (isCorner && lockAspect) {
+        syncTextLayerScaleFromBox(l, { lockScaleX: session.origScaleX ?? 1 });
+      } else {
+        syncTextLayerScaleFromBox(l, { preserveFontSize: session.signY === 0 });
+      }
     }
 
     const centerOffsetRotated = rotatePoint(
@@ -1678,29 +1738,33 @@ function onPointerMove(e: PointerEvent) {
   }
 
   if (session.kind === 'artboard-edge') {
-    const dx = Math.round(world.x - session.startWorld.x);
-    const dy = Math.round(world.y - session.startWorld.y);
+    const zoom = editorState.viewport.zoom;
+    const dx = Math.round((e.clientX - session.startClientX) / zoom);
+    const dy = Math.round((e.clientY - session.startClientY) / zoom);
     if (session.edge === 'right') {
       editorState.artboard.width = Math.max(64, session.origW + dx);
     } else if (session.edge === 'bottom') {
       editorState.artboard.height = Math.max(64, session.origH + dy);
     } else if (session.edge === 'left') {
       const nextW = Math.max(64, session.origW - dx);
-      const appliedShift = nextW - editorState.artboard.width;
-      if (appliedShift !== 0) {
-        editorState.artboard.width = nextW;
-        for (const l of editorState.layers) l.x += appliedShift;
-        editorState.viewport.panX -= appliedShift * editorState.viewport.zoom;
+      const deltaW = nextW - session.origW;
+      editorState.artboard.width = nextW;
+      editorState.viewport.panX = session.origPanX - deltaW * zoom;
+      for (const init of session.origLayerPositions) {
+        const l = editorState.layers.find((item) => item.id === init.id);
+        if (l) l.x = init.x + deltaW;
       }
     } else if (session.edge === 'top') {
       const nextH = Math.max(64, session.origH - dy);
-      const appliedShift = nextH - editorState.artboard.height;
-      if (appliedShift !== 0) {
-        editorState.artboard.height = nextH;
-        for (const l of editorState.layers) l.y += appliedShift;
-        editorState.viewport.panY -= appliedShift * editorState.viewport.zoom;
+      const deltaH = nextH - session.origH;
+      editorState.artboard.height = nextH;
+      editorState.viewport.panY = session.origPanY - deltaH * zoom;
+      for (const init of session.origLayerPositions) {
+        const l = editorState.layers.find((item) => item.id === init.id);
+        if (l) l.y = init.y + deltaH;
       }
     }
+    scheduleRender();
     return;
   }
 
@@ -1819,19 +1883,87 @@ function onPointerMove(e: PointerEvent) {
   }
 }
 
+function hitTestAssetLibraryPanel(
+  clientX: number,
+  clientY: number,
+): { targetLibId: string } | null {
+  if (!editorState.leftSidebarOpen) return null;
+  const panel = document.querySelector<HTMLElement>('[data-asset-library-panel]');
+  if (!panel) return null;
+  const rect = panel.getBoundingClientRect();
+  if (
+    clientX < rect.left ||
+    clientX > rect.right ||
+    clientY < rect.top ||
+    clientY > rect.bottom
+  ) {
+    return null;
+  }
+  const tabs = panel.querySelectorAll<HTMLElement>('[data-library-tab-id]');
+  for (const tab of tabs) {
+    const tr = tab.getBoundingClientRect();
+    if (clientX >= tr.left && clientX <= tr.right && clientY >= tr.top && clientY <= tr.bottom) {
+      const libId = tab.dataset.libraryTabId;
+      if (libId) return { targetLibId: libId };
+    }
+  }
+  return { targetLibId: activeLibrary.value.id };
+}
+
+function onPointerCancel(e: PointerEvent) {
+  displayCanvasRef.value?.releasePointerCapture(e.pointerId);
+  if (activeSession?.kind === 'move' && canvasDragCollectState.overLibrary) {
+    for (const init of activeSession.initialPositions) {
+      const l = editorState.layers.find((item) => item.id === init.id);
+      if (l) {
+        l.x = init.x;
+        l.y = init.y;
+      }
+    }
+  }
+  resetCanvasDragCollectState();
+  activeSnapGuides.value = [];
+  activeSession = null;
+  scheduleRender();
+}
+
 function onPointerUp(e: PointerEvent) {
   displayCanvasRef.value?.releasePointerCapture(e.pointerId);
   if (activeSnapGuides.value.length > 0) {
     activeSnapGuides.value = [];
     scheduleRender();
   }
-  if (!activeSession) return;
+  if (!activeSession) {
+    resetCanvasDragCollectState();
+    return;
+  }
 
   const session = activeSession;
   activeSession = null;
 
-  if (session.kind === 'move' && session.moved) {
-    pushHistory();
+  if (session.kind === 'move') {
+    const wasOverLib = canvasDragCollectState.overLibrary;
+    const dropLibId = canvasDragCollectState.targetLibId ?? undefined;
+    resetCanvasDragCollectState();
+
+    if (wasOverLib) {
+      const draggedLayers: EditorLayer[] = [];
+      for (const init of session.initialPositions) {
+        const l = editorState.layers.find((item) => item.id === init.id);
+        if (l) {
+          l.x = init.x;
+          l.y = init.y;
+          draggedLayers.push(l);
+        }
+      }
+      saveLayersToLibrary(draggedLayers, dropLibId);
+      scheduleRender();
+      return;
+    }
+
+    if (session.moved) {
+      pushHistory();
+    }
     return;
   }
 
@@ -2087,24 +2219,69 @@ const overlaySafeInsetStyle = computed(() => ({
   right: `${(editorState.rightSidebarOpen ? RIGHT_SIDEBAR_WIDTH : 0) + 12}px`,
 }));
 
+const editingTextRows = computed(() =>
+  Math.max(2, Math.min(6, editingTextDraft.value.split('\n').length)),
+);
+
 const inlineEditorStyle = computed(() => {
   const layer = editingTextLayer.value;
   if (!layer) return {};
-  const screenCenter = worldToScreen({ x: layer.x, y: layer.y });
-  const z = editorState.viewport.zoom;
-  const w = Math.max(160, layer.width * z + 36);
-  const h = Math.max(56, layer.height * z + 24);
+  const aabb = getLayerWorldAABB(layer);
+  const topLeftScreen = worldToScreen({ x: aabb.minX, y: aabb.minY });
+  const bottomRightScreen = worldToScreen({ x: aabb.maxX, y: aabb.maxY });
+  const centerX = (topLeftScreen.x + bottomRightScreen.x) / 2;
+
+  const cw = Math.max(320, editorState.viewport.containerWidth);
+  const ch = Math.max(240, editorState.viewport.containerHeight);
+  const leftInset = (editorState.leftSidebarOpen ? LEFT_SIDEBAR_WIDTH : 0) + 12;
+  const rightInset = (editorState.rightSidebarOpen ? RIGHT_SIDEBAR_WIDTH : 0) + 12;
+  const availW = Math.max(200, cw - leftInset - rightInset);
+
+  const w = Math.min(300, Math.max(220, availW));
+  const estHeight = editingTextRows.value * 21 + 66;
+  const bottomSafe = ch - 62;
+
+  let top = bottomRightScreen.y + 12;
+  if (top + estHeight > bottomSafe) {
+    const aboveTop = topLeftScreen.y - estHeight - 14;
+    top = aboveTop >= 12 ? aboveTop : Math.max(12, Math.min(bottomSafe - estHeight, top));
+  }
+  top = Math.max(12, Math.min(Math.max(12, bottomSafe - estHeight), top));
+
+  const maxLeft = Math.max(leftInset, cw - rightInset - w);
+  const left = Math.max(leftInset, Math.min(maxLeft, centerX - w / 2));
+
   return {
-    left: `${screenCenter.x - w / 2}px`,
-    top: `${screenCenter.y - h / 2}px`,
-    width: `${w}px`,
-    minHeight: `${h}px`,
+    left: `${Math.round(left)}px`,
+    top: `${Math.round(top)}px`,
+    width: `${Math.round(w)}px`,
   };
 });
 
+function onCutoutDragStart(e: DragEvent) {
+  if (!hasActiveCutoutSelection.value) {
+    e.preventDefault();
+    return;
+  }
+  e.dataTransfer?.setData('application/x-pickstick-cutout-selection', '1');
+  if (e.dataTransfer) {
+    e.dataTransfer.effectAllowed = 'copy';
+  }
+}
+
+function handleCollectCutoutEvent(e: Event) {
+  const detail = (e as CustomEvent<{ targetLibId?: string }>).detail;
+  void executeCutoutExtract('copy-lib', detail?.targetLibId);
+}
+
 // Drag and drop assets or OS files onto canvas
 function onDragOver(e: DragEvent) {
-  if (e.dataTransfer?.types.includes('application/x-pickstick-layer-reorder')) return;
+  if (
+    e.dataTransfer?.types.includes('application/x-pickstick-layer-reorder') ||
+    e.dataTransfer?.types.includes('application/x-pickstick-cutout-selection')
+  ) {
+    return;
+  }
   e.preventDefault();
   isDragOver.value = true;
 }
@@ -2119,7 +2296,12 @@ function isProjectArchiveFile(filename: string): boolean {
 }
 
 async function onDrop(e: DragEvent) {
-  if (e.dataTransfer?.types.includes('application/x-pickstick-layer-reorder')) return;
+  if (
+    e.dataTransfer?.types.includes('application/x-pickstick-layer-reorder') ||
+    e.dataTransfer?.types.includes('application/x-pickstick-cutout-selection')
+  ) {
+    return;
+  }
   e.preventDefault();
   isDragOver.value = false;
 
@@ -2303,6 +2485,7 @@ let resizeObserver: ResizeObserver | null = null;
 onMounted(() => {
   window.addEventListener('keydown', handleKeyDown);
   window.addEventListener('keyup', handleKeyUp);
+  window.addEventListener('pickstick:collect-cutout', handleCollectCutoutEvent);
 
   if (containerRef.value) {
     resizeObserver = new ResizeObserver((entries) => {
@@ -2319,6 +2502,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleKeyDown);
   window.removeEventListener('keyup', handleKeyUp);
+  window.removeEventListener('pickstick:collect-cutout', handleCollectCutoutEvent);
+  resetCanvasDragCollectState();
   resizeObserver?.disconnect();
   if (rafId !== null) cancelAnimationFrame(rafId);
 });
@@ -2444,6 +2629,7 @@ onBeforeUnmount(() => {
       @pointerdown="onPointerDown"
       @pointermove="onPointerMove"
       @pointerup="onPointerUp"
+      @pointercancel="onPointerCancel"
       @dblclick="onDoubleClick"
       @wheel="onWheel"
       @contextmenu.prevent
@@ -2566,7 +2752,10 @@ onBeforeUnmount(() => {
         <button
           type="button"
           :disabled="!hasActiveCutoutSelection"
+          :draggable="hasActiveCutoutSelection"
           class="flex items-center gap-1 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 disabled:pointer-events-none text-white text-xs font-medium px-2.5 py-1 transition cursor-pointer"
+          title="点击复制入库，或直接拖拽到左侧素材库"
+          @dragstart="onCutoutDragStart"
           @click="executeCutoutExtract('copy-lib')"
         >
           <CopyPlus class="w-3.5 h-3.5" />
@@ -2618,35 +2807,51 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Inline Vector Text Editor Overlay -->
+    <!-- Inline Vector Text Editor Popover (Compact, auto-sized, never covers text) -->
     <div
       v-if="editingTextLayer"
-      class="absolute z-30 rounded-xl border border-blue-400 bg-slate-900/95 p-2 shadow-2xl"
+      class="absolute z-30 rounded-xl border border-blue-500/60 bg-slate-900/95 p-2.5 shadow-2xl backdrop-blur-md flex flex-col gap-2"
       :style="inlineEditorStyle"
       @focusout="onInlineEditorFocusOut"
     >
       <textarea
         ref="textInputRef"
         v-model="editingTextDraft"
-        rows="2"
-        class="w-full h-full resize-none bg-transparent text-slate-100 text-sm focus:outline-none"
+        :rows="editingTextRows"
+        class="w-full resize-none rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-1.5 text-sm leading-snug text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-blue-500/70"
         :style="{ fontFamily: formatCssFontFamily(editingTextLayer.fontFamily) }"
-        placeholder="输入文字或直接输入系统 Emoji（支持换行）..."
+        placeholder="输入文字或 Emoji（Enter 换行）..."
         @input="onInlineTextChange"
         @keydown.esc.stop="commitInlineTextEditing"
         @keydown.ctrl.enter.stop="commitInlineTextEditing"
+        @keydown.meta.enter.stop="commitInlineTextEditing"
       />
-      <div class="flex items-center justify-between text-[11px] text-slate-400 pt-1 border-t border-slate-800">
-        <span>Ctrl+Enter 或点击外部完成</span>
+      <div class="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+        <span>Enter 换行 · Ctrl+Enter 完成</span>
         <button
           type="button"
-          class="text-blue-400 hover:text-blue-300 font-medium cursor-pointer"
+          class="rounded-md bg-blue-600 hover:bg-blue-500 text-white px-2.5 py-0.5 text-[11px] font-medium transition cursor-pointer"
           @click="commitInlineTextEditing"
         >
           完成
         </button>
       </div>
     </div>
+
+    <!-- Floating Drag-to-Library Collect Badge -->
+    <Teleport to="body">
+      <div
+        v-if="canvasDragCollectState.overLibrary"
+        class="pointer-events-none fixed z-50 flex items-center gap-1.5 rounded-lg border border-blue-400/70 bg-slate-900/95 px-2.5 py-1.5 text-xs font-medium text-blue-300 shadow-2xl backdrop-blur"
+        :style="{
+          left: `${canvasDragCollectState.clientX + 14}px`,
+          top: `${canvasDragCollectState.clientY + 14}px`,
+        }"
+      >
+        <BookmarkPlus class="w-3.5 h-3.5 shrink-0 text-blue-400" />
+        <span class="max-w-44 truncate">收藏「{{ canvasDragCollectState.label }}」</span>
+      </div>
+    </Teleport>
 
     <!-- Active Endpoint Precision Keyboard Banner -->
     <div

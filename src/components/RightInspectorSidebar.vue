@@ -200,7 +200,7 @@ function onLayerDragStart(e: DragEvent, layer: EditorLayer, visualIdx: number) {
   dropInsertSlot.value = null;
   e.dataTransfer?.setData('application/x-pickstick-layer-reorder', layer.id);
   if (e.dataTransfer) {
-    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.effectAllowed = 'copyMove';
   }
 }
 
@@ -314,13 +314,16 @@ const isSelectedTextStretched = computed(() => {
   const sel = primarySelectedLayer.value;
   if (!sel || sel.type !== 'text') return false;
   const sx = sel.scaleX ?? 1;
-  const sy = sel.scaleY ?? 1;
-  return Math.abs(sx - 1) > 0.02 || Math.abs(sy - 1) > 0.02;
+  return Math.abs(sx - 1) > 0.02;
+});
+
+const selectedTextWidthRatioPercent = computed(() => {
+  const sel = primarySelectedLayer.value;
+  if (!sel || sel.type !== 'text') return 100;
+  return Math.round((sel.scaleX ?? 1) * 100);
 });
 
 function resetTextLayerScale(layer: TextLayer) {
-  const sy = layer.scaleY && layer.scaleY > 0 ? layer.scaleY : 1;
-  layer.fontSize = Math.max(10, Math.min(500, Math.round(layer.fontSize * sy)));
   layer.scaleX = 1;
   layer.scaleY = 1;
   updateTextLayerMetrics(layer);
@@ -939,8 +942,8 @@ function layerTypeBadge(layer: EditorLayer): string {
               <input
                 v-model.number="primarySelectedLayer.fontSize"
                 type="number"
-                min="10"
-                max="500"
+                min="8"
+                max="800"
                 class="w-10 bg-transparent text-slate-100 text-right focus:outline-none"
                 @change="onTextPropUpdated(primarySelectedLayer)"
               />
@@ -983,7 +986,7 @@ function layerTypeBadge(layer: EditorLayer): string {
               v-if="isSelectedTextStretched"
               type="button"
               class="px-1.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-blue-300 cursor-pointer"
-              title="将拉伸变形恢复为 1:1 原始字体比例"
+              :title="`当前横向字宽比例 ${selectedTextWidthRatioPercent}%，点击恢复 1:1 原始字形`"
               @click="resetTextLayerScale(primarySelectedLayer)"
             >
               1:1

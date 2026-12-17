@@ -175,6 +175,24 @@ watch(
   { immediate: true },
 );
 
+export const canvasDragCollectState = reactive({
+  active: false,
+  overLibrary: false,
+  targetLibId: null as string | null,
+  label: '',
+  count: 0,
+  clientX: 0,
+  clientY: 0,
+});
+
+export function resetCanvasDragCollectState() {
+  canvasDragCollectState.active = false;
+  canvasDragCollectState.overLibrary = false;
+  canvasDragCollectState.targetLibId = null;
+  canvasDragCollectState.label = '';
+  canvasDragCollectState.count = 0;
+}
+
 export const selectedLayers = computed(() =>
   editorState.layers.filter((l) => editorState.selectedLayerIds.includes(l.id)),
 );
@@ -515,23 +533,71 @@ export function addTextLayer(initialText = '双击编辑文字', worldPos?: Poin
   return layer;
 }
 
+const MIN_TEXT_FONT_SIZE = 8;
+const MAX_TEXT_FONT_SIZE = 800;
+
+export function solveTextFontSizeFromHeight(layer: TextLayer, targetHeight: number): number {
+  const lines = (layer.text || ' ').split('\n');
+  const pad = layer.bgEnabled ? layer.bgPadding * 2 : 12;
+  const strokeExtra = layer.strokeWidth * 2;
+  // Subtract 0.5 to cleanly invert Math.ceil in measureTextLayerDimensions
+  const raw = (targetHeight - 0.5 - pad - strokeExtra) / Math.max(1, lines.length * 1.28);
+  return Math.max(MIN_TEXT_FONT_SIZE, Math.min(MAX_TEXT_FONT_SIZE, Math.round(raw)));
+}
+
 export function updateTextLayerMetrics(layer: TextLayer) {
-  const dims = measureTextLayerDimensions(layer);
-  const sx = layer.scaleX && layer.scaleX > 0 ? layer.scaleX : 1;
-  const sy = layer.scaleY && layer.scaleY > 0 ? layer.scaleY : 1;
+  // Canonicalize legacy scaleY into fontSize so scaleY is always 1
+  const rawSy = layer.scaleY && layer.scaleY > 0 ? layer.scaleY : 1;
+  let sx = layer.scaleX && layer.scaleX > 0 ? layer.scaleX : 1;
+  if (Math.abs(rawSy - 1) > 0.01) {
+    layer.fontSize = Math.max(
+      MIN_TEXT_FONT_SIZE,
+      Math.min(MAX_TEXT_FONT_SIZE, Math.round(layer.fontSize * rawSy)),
+    );
+    sx = Number((sx / rawSy).toFixed(4));
+  }
+  layer.fontSize = Math.max(
+    MIN_TEXT_FONT_SIZE,
+    Math.min(MAX_TEXT_FONT_SIZE, Math.round(layer.fontSize || 40)),
+  );
   layer.scaleX = sx;
-  layer.scaleY = sy;
+  layer.scaleY = 1;
+
+  const dims = measureTextLayerDimensions(layer);
   layer.width = Math.max(8, Number((dims.width * sx).toFixed(1)));
-  layer.height = Math.max(8, Number((dims.height * sy).toFixed(1)));
+  layer.height = Math.max(8, Number(dims.height.toFixed(1)));
   if (!layer.customNamed) {
     layer.name = `文字: ${(layer.text || '空').replace(/\n/g, ' ').slice(0, 12)}`;
   }
 }
 
-export function syncTextLayerScaleFromBox(layer: TextLayer) {
+export function syncTextLayerScaleFromBox(
+  layer: TextLayer,
+  options?: { preserveFontSize?: boolean; lockScaleX?: number },
+) {
+  if (options?.lockScaleX !== undefined) {
+    const lockedSx = options.lockScaleX > 0 ? options.lockScaleX : 1;
+    layer.fontSize = solveTextFontSizeFromHeight(layer, layer.height);
+    layer.scaleX = Number(lockedSx.toFixed(4));
+    layer.scaleY = 1;
+    const dims = measureTextLayerDimensions(layer);
+    layer.width = Math.max(8, Number((dims.width * layer.scaleX).toFixed(1)));
+    layer.height = Math.max(8, Number(dims.height.toFixed(1)));
+    return;
+  }
+
+  if (!options?.preserveFontSize) {
+    const currentDims = measureTextLayerDimensions(layer);
+    if (Math.abs(layer.height - currentDims.height) >= 1) {
+      layer.fontSize = solveTextFontSizeFromHeight(layer, layer.height);
+    }
+  }
+
   const dims = measureTextLayerDimensions(layer);
+  layer.scaleY = 1;
   layer.scaleX = Number((Math.max(4, layer.width) / Math.max(1, dims.width)).toFixed(4));
-  layer.scaleY = Number((Math.max(4, layer.height) / Math.max(1, dims.height)).toFixed(4));
+  layer.width = Math.max(4, Number(layer.width.toFixed(1)));
+  layer.height = Math.max(8, Number(dims.height.toFixed(1)));
 }
 
 export function recordCustomFont(rawFont: string) {
@@ -707,8 +773,14 @@ export async function addFilesToLibrary(files: File[] | FileList, targetLibId?: 
   return added;
 }
 
-export function saveLayerToActiveLibrary(layer: EditorLayer): AssetItem | null {
-  const lib = activeLibrary.value;
+export function saveLayerToActiveLibrary(
+  layer: EditorLayer,
+  targetLibId?: string,
+  silent = false,
+): AssetItem | null {
+  const lib =
+    (targetLibId ? editorState.libraries.find((l) => l.id === targetLibId) : undefined) ??
+    activeLibrary.value;
 
   if (layer.type === 'image') {
     const res = getResource(layer.resourceId);
@@ -723,12 +795,12 @@ export function saveLayerToActiveLibrary(layer: EditorLayer): AssetItem | null {
       resourceId: res.id,
     };
     lib.items.unshift(item);
-    showToast(`已加入素材库「${lib.name}」`, 'success');
+    if (!silent) showToast(`已收藏到「${lib.name}」`, 'success');
     return item;
   }
 
   if (layer.type === 'mosaic') {
-    showToast('动态打码遮罩不支持存入素材库', 'info');
+    if (!silent) showToast('动态打码遮罩不支持存入素材库', 'info');
     return null;
   }
 
@@ -751,8 +823,28 @@ export function saveLayerToActiveLibrary(layer: EditorLayer): AssetItem | null {
   };
 
   lib.items.unshift(item);
-  showToast(`矢量素材已加入「${lib.name}」`, 'success');
+  if (!silent) showToast(`矢量素材已收藏到「${lib.name}」`, 'success');
   return item;
+}
+
+export function saveLayersToLibrary(layers: EditorLayer[], targetLibId?: string): number {
+  const lib =
+    (targetLibId ? editorState.libraries.find((l) => l.id === targetLibId) : undefined) ??
+    activeLibrary.value;
+  let saved = 0;
+  for (const layer of layers) {
+    if (saveLayerToActiveLibrary(layer, lib.id, true)) {
+      saved++;
+    }
+  }
+  if (saved === 1) {
+    showToast(`已收藏「${layers[0].name}」到「${lib.name}」`, 'success');
+  } else if (saved > 1) {
+    showToast(`已收藏 ${saved} 个元素到「${lib.name}」`, 'success');
+  } else if (layers.length > 0) {
+    showToast('动态打码遮罩不支持存入素材库', 'info');
+  }
+  return saved;
 }
 
 export function createLibrary(name?: string): AssetLibrary {
@@ -1010,7 +1102,7 @@ export function nudgeActiveSelectionOrHandle(dx: number, dy: number): boolean {
       sel.width = Number(newW.toFixed(1));
       sel.height = Number(newH.toFixed(1));
       if (sel.type === 'text') {
-        syncTextLayerScaleFromBox(sel);
+        syncTextLayerScaleFromBox(sel, { preserveFontSize: sy === 0 });
       }
 
       const centerOffsetRotated = rotatePoint(

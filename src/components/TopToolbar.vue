@@ -69,6 +69,31 @@ const insertImgInputRef = ref<HTMLInputElement | null>(null);
 const projectInputRef = ref<HTMLInputElement | null>(null);
 
 const popoverRootRef = ref<HTMLDivElement | null>(null);
+const toolsStripRef = ref<HTMLDivElement | null>(null);
+const canScrollToolsLeft = ref(false);
+const canScrollToolsRight = ref(false);
+
+function updateToolsScrollIndicators() {
+  const el = toolsStripRef.value;
+  if (!el) return;
+  const maxScroll = el.scrollWidth - el.clientWidth;
+  canScrollToolsLeft.value = maxScroll > 2 && el.scrollLeft > 2;
+  canScrollToolsRight.value = maxScroll > 2 && el.scrollLeft < maxScroll - 2;
+}
+
+function onToolsStripWheel(e: WheelEvent) {
+  const el = toolsStripRef.value;
+  if (!el || el.scrollWidth <= el.clientWidth) return;
+
+  // Preserve native horizontal trackpad gestures when horizontal delta dominates
+  if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+  if (e.deltaY === 0) return;
+
+  e.preventDefault();
+  const scale = e.deltaMode === 1 ? 24 : e.deltaMode === 2 ? el.clientWidth : 1;
+  el.scrollLeft += e.deltaY * scale;
+  updateToolsScrollIndicators();
+}
 
 function selectTool(tool: ToolType) {
   editorState.activeTool = tool;
@@ -122,12 +147,20 @@ function onDocumentClick(e: MouseEvent) {
   }
 }
 
+let toolsResizeObserver: ResizeObserver | null = null;
+
 onMounted(() => {
   document.addEventListener('pointerdown', onDocumentClick);
+  if (toolsStripRef.value) {
+    updateToolsScrollIndicators();
+    toolsResizeObserver = new ResizeObserver(updateToolsScrollIndicators);
+    toolsResizeObserver.observe(toolsStripRef.value);
+  }
 });
 
 onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', onDocumentClick);
+  toolsResizeObserver?.disconnect();
 });
 </script>
 
@@ -208,10 +241,17 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <!-- Center Tools Strip -->
-    <div class="flex items-center gap-1 overflow-x-auto no-scrollbar">
-      <!-- Navigation & Vector Text -->
-      <div class="flex items-center gap-0.5 rounded-xl bg-slate-950/80 border border-slate-800 p-0.5">
+    <!-- Center Tools Strip (supports mouse wheel vertical -> horizontal scrolling) -->
+    <div class="relative flex-1 min-w-0 flex items-center justify-center">
+      <div
+        ref="toolsStripRef"
+        data-tools-strip="true"
+        class="flex items-center gap-1 max-w-full overflow-x-auto no-scrollbar"
+        @wheel="onToolsStripWheel"
+        @scroll="updateToolsScrollIndicators"
+      >
+        <!-- Navigation & Vector Text -->
+        <div class="flex items-center gap-0.5 shrink-0 rounded-xl bg-slate-950/80 border border-slate-800 p-0.5">
         <button
           type="button"
           class="p-1.5 rounded-lg transition cursor-pointer"
@@ -265,7 +305,7 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- Drawing & Dynamic Mosaic/Blur Tools -->
-      <div class="flex items-center gap-0.5 rounded-xl bg-slate-950/80 border border-slate-800 p-0.5">
+      <div class="flex items-center gap-0.5 shrink-0 rounded-xl bg-slate-950/80 border border-slate-800 p-0.5">
         <button
           type="button"
           class="p-1.5 rounded-lg transition cursor-pointer"
@@ -366,7 +406,7 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- Selection & Magic Cutout Tools -->
-      <div class="flex items-center gap-0.5 rounded-xl bg-slate-950/80 border border-slate-800 p-0.5">
+      <div class="flex items-center gap-0.5 shrink-0 rounded-xl bg-slate-950/80 border border-slate-800 p-0.5">
         <button
           type="button"
           class="p-1.5 rounded-lg transition cursor-pointer"
@@ -438,6 +478,17 @@ onBeforeUnmount(() => {
           <span class="hidden xl:inline">AI抠图</span>
         </button>
       </div>
+      </div>
+
+      <!-- Subtle overflow edge fades when tools strip is horizontally scrollable -->
+      <div
+        v-if="canScrollToolsLeft"
+        class="pointer-events-none absolute left-0 top-0 bottom-0 w-5 bg-gradient-to-r from-slate-900 to-transparent"
+      />
+      <div
+        v-if="canScrollToolsRight"
+        class="pointer-events-none absolute right-0 top-0 bottom-0 w-5 bg-gradient-to-l from-slate-900 to-transparent"
+      />
     </div>
 
     <!-- Right History & Export Controls -->

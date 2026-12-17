@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { Monitor } from '@lucide/vue';
 import TopToolbar from '@/components/TopToolbar.vue';
 import AssetLibrarySidebar from '@/components/AssetLibrarySidebar.vue';
 import EditorCanvas from '@/components/EditorCanvas.vue';
 import RightInspectorSidebar from '@/components/RightInspectorSidebar.vue';
 import ExternalCutoutModal from '@/components/ExternalCutoutModal.vue';
+import BrandLogo from '@/components/BrandLogo.vue';
 import {
   addImageFileToCanvas,
   copySelectedToInternalClipboard,
@@ -19,6 +21,21 @@ import {
   showToast,
   undo,
 } from '@/store/editor';
+
+const MIN_VIEWPORT_WIDTH = 768;
+const MIN_VIEWPORT_HEIGHT = 480;
+
+const viewportWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1280);
+const viewportHeight = ref(typeof window !== 'undefined' ? window.innerHeight : 800);
+
+const isScreenTooSmall = computed(
+  () => viewportWidth.value < MIN_VIEWPORT_WIDTH || viewportHeight.value < MIN_VIEWPORT_HEIGHT,
+);
+
+function updateViewportSize() {
+  viewportWidth.value = window.innerWidth;
+  viewportHeight.value = window.innerHeight;
+}
 
 function onGlobalKeyDown(e: KeyboardEvent) {
   const target = e.target as HTMLElement | null;
@@ -144,11 +161,14 @@ async function onGlobalPaste(e: ClipboardEvent) {
 }
 
 onMounted(() => {
+  updateViewportSize();
+  window.addEventListener('resize', updateViewportSize);
   window.addEventListener('keydown', onGlobalKeyDown);
   window.addEventListener('paste', onGlobalPaste);
 });
 
 onBeforeUnmount(() => {
+  window.removeEventListener('resize', updateViewportSize);
   window.removeEventListener('keydown', onGlobalKeyDown);
   window.removeEventListener('paste', onGlobalPaste);
 });
@@ -179,6 +199,38 @@ onBeforeUnmount(() => {
         "
       >
         {{ t.message }}
+      </div>
+    </div>
+
+    <!-- Small Screen Viewport Guard Overlay -->
+    <div
+      v-if="isScreenTooSmall"
+      data-small-screen-guard="true"
+      class="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/95 backdrop-blur-md p-6"
+    >
+      <div
+        class="w-full max-w-sm rounded-2xl border border-slate-800 bg-slate-900 p-6 text-center shadow-2xl space-y-4"
+      >
+        <div class="mx-auto flex h-12 w-12 items-center justify-center rounded-xl border border-slate-800 bg-slate-950 p-2">
+          <BrandLogo class="h-full w-full" />
+        </div>
+        <div class="space-y-1.5">
+          <h2 class="text-base font-semibold text-slate-100">当前屏幕尺寸过小</h2>
+          <p class="text-xs leading-relaxed text-slate-400">
+            PickStick 拾贴是一款面向桌面端与大屏平板的图片编辑工具，请在更宽敞的窗口中使用。
+          </p>
+        </div>
+        <div
+          class="inline-flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/80 px-3 py-1.5 text-xs text-slate-300"
+        >
+          <Monitor class="h-3.5 w-3.5 text-blue-400 shrink-0" />
+          <span class="font-mono">{{ viewportWidth }} × {{ viewportHeight }} px</span>
+          <span class="text-slate-600">/</span>
+          <span class="text-slate-400">需 ≥ {{ MIN_VIEWPORT_WIDTH }} × {{ MIN_VIEWPORT_HEIGHT }}</span>
+        </div>
+        <p class="text-[11px] text-slate-500">
+          拉宽浏览器窗口或切换横屏后将自动恢复编辑界面，当前画布内容不会丢失。
+        </p>
       </div>
     </div>
   </div>

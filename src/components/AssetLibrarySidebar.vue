@@ -17,10 +17,12 @@ import type { AssetItem, TextLayer } from '@/types/editor';
 import {
   activeLibrary,
   addFilesToLibrary,
+  canvasDragCollectState,
   createLibrary,
   deleteLibrary,
   editorState,
   placeAssetOnCanvas,
+  saveLayerToActiveLibrary,
   showToast,
 } from '@/store/editor';
 import { generateId } from '@/store/resources';
@@ -39,6 +41,42 @@ const searchQuery = ref('');
 const renamingLibId = ref<string | null>(null);
 const renameDraft = ref('');
 const isDroppingFiles = ref(false);
+const htmlDropMode = ref<'files' | 'layer' | 'cutout'>('files');
+const htmlHoveredLibId = ref<string | null>(null);
+
+const highlightedDropLibId = computed(() => {
+  if (canvasDragCollectState.overLibrary) {
+    return canvasDragCollectState.targetLibId ?? activeLibrary.value.id;
+  }
+  if (isDroppingFiles.value) {
+    return htmlHoveredLibId.value ?? activeLibrary.value.id;
+  }
+  return null;
+});
+
+const dropTargetLibraryName = computed(() => {
+  const id = highlightedDropLibId.value;
+  if (!id) return activeLibrary.value.name;
+  return editorState.libraries.find((l) => l.id === id)?.name ?? activeLibrary.value.name;
+});
+
+const showDropOverlay = computed(
+  () => isDroppingFiles.value || canvasDragCollectState.overLibrary,
+);
+
+const dropOverlayText = computed(() => {
+  const libName = dropTargetLibraryName.value;
+  if (canvasDragCollectState.overLibrary) {
+    return `松开收藏「${canvasDragCollectState.label}」到「${libName}」`;
+  }
+  if (htmlDropMode.value === 'layer') {
+    return `松开收藏图层到「${libName}」`;
+  }
+  if (htmlDropMode.value === 'cutout') {
+    return `松开将抠图选区收藏到「${libName}」`;
+  }
+  return `松开导入到「${libName}」`;
+});
 
 const quickTextPreset = ref('');
 
@@ -167,16 +205,72 @@ function removeAssetItem(itemId: string) {
   }
 }
 
+function detectHoveredLibTabId(e: DragEvent): string | null {
+  const el = (e.target as HTMLElement | null)?.closest?.<HTMLElement>('[data-library-tab-id]');
+  return el?.dataset.libraryTabId ?? null;
+}
+
 function onDragOverSidebar(e: DragEvent) {
-  if (e.dataTransfer?.types.includes('application/x-pickstick-layer-reorder')) return;
+  const types = e.dataTransfer?.types ?? [];
+  if (types.includes('application/x-pickstick-asset')) return;
+
   e.preventDefault();
   isDroppingFiles.value = true;
+  htmlHoveredLibId.value = detectHoveredLibTabId(e);
+
+  if (types.includes('application/x-pickstick-layer-reorder')) {
+    htmlDropMode.value = 'layer';
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+  } else if (types.includes('application/x-pickstick-cutout-selection')) {
+    htmlDropMode.value = 'cutout';
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+  } else {
+    htmlDropMode.value = 'files';
+  }
+}
+
+function onDragLeaveSidebar(e: DragEvent) {
+  const aside = e.currentTarget as HTMLElement | null;
+  if (aside) {
+    const rect = aside.getBoundingClientRect();
+    if (
+      e.clientX > rect.left &&
+      e.clientX < rect.right &&
+      e.clientY > rect.top &&
+      e.clientY < rect.bottom
+    ) {
+      return;
+    }
+  }
+  isDroppingFiles.value = false;
+  htmlHoveredLibId.value = null;
 }
 
 async function onDropFilesIntoSidebar(e: DragEvent) {
-  if (e.dataTransfer?.types.includes('application/x-pickstick-layer-reorder')) return;
+  const types = e.dataTransfer?.types ?? [];
+  if (types.includes('application/x-pickstick-asset')) return;
+
   e.preventDefault();
+  const targetLibId = detectHoveredLibTabId(e) ?? htmlHoveredLibId.value ?? activeLibrary.value.id;
   isDroppingFiles.value = false;
+  htmlHoveredLibId.value = null;
+
+  const layerId = e.dataTransfer?.getData('application/x-pickstick-layer-reorder');
+  if (layerId) {
+    const layer = editorState.layers.find((l) => l.id === layerId);
+    if (layer) {
+      saveLayerToActiveLibrary(layer, targetLibId);
+    }
+    return;
+  }
+
+  if (e.dataTransfer?.getData('application/x-pickstick-cutout-selection')) {
+    window.dispatchEvent(
+      new CustomEvent('pickstick:collect-cutout', { detail: { targetLibId } }),
+    );
+    return;
+  }
+
   const files = e.dataTransfer?.files;
   if (!files || files.length === 0) return;
 
@@ -187,9 +281,11 @@ async function onDropFilesIntoSidebar(e: DragEvent) {
     await importAssetLibraryZip(zf);
   }
   if (imgFiles.length > 0) {
-    const count = await addFilesToLibrary(imgFiles);
+    const count = await addFilesToLibrary(imgFiles, targetLibId);
     if (count > 0) {
-      showToast(`已添加 ${count} 个素材到「${activeLibrary.value.name}」`, 'success');
+      const libName =
+        editorState.libraries.find((l) => l.id === targetLibId)?.name ?? activeLibrary.value.name;
+      showToast(`已添加 ${count} 个素材到「${libName}」`, 'success');
     }
   }
 }
@@ -204,6 +300,7 @@ function badgeLabel(item: AssetItem): string {
 
 <template>
   <aside
+    data-asset-library-panel="true"
     :inert="!editorState.leftSidebarOpen"
     class="absolute left-0 top-0 bottom-0 z-20 w-64 border-r border-slate-800/90 bg-slate-900/95 backdrop-blur-sm flex flex-col select-none transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform"
     :class="
@@ -212,7 +309,7 @@ function badgeLabel(item: AssetItem): string {
         : '-translate-x-full pointer-events-none'
     "
     @dragover="onDragOverSidebar"
-    @dragleave="isDroppingFiles = false"
+    @dragleave="onDragLeaveSidebar"
     @drop="onDropFilesIntoSidebar"
   >
     <!-- Multi-Library Tabs Bar -->
@@ -235,11 +332,14 @@ function badgeLabel(item: AssetItem): string {
         <div
           v-for="lib in editorState.libraries"
           :key="lib.id"
+          :data-library-tab-id="lib.id"
           class="group flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs shrink-0 transition cursor-pointer"
           :class="
-            lib.id === activeLibrary.id
-              ? 'bg-blue-600/25 text-blue-300 border border-blue-500/40'
-              : 'bg-slate-800/70 text-slate-400 hover:text-slate-200'
+            highlightedDropLibId === lib.id
+              ? 'bg-blue-600/35 text-blue-200 border border-blue-400 ring-1 ring-blue-400/50'
+              : lib.id === activeLibrary.id
+                ? 'bg-blue-600/25 text-blue-300 border border-blue-500/40'
+                : 'bg-slate-800/70 text-slate-400 hover:text-slate-200'
           "
           @click="editorState.activeLibraryId = lib.id"
           @dblclick="startRenameLibrary(lib.id, lib.name)"
@@ -401,7 +501,7 @@ function badgeLabel(item: AssetItem): string {
       >
         <p class="text-slate-400 font-medium">当前库暂无素材</p>
         <p class="leading-relaxed">
-          可拖入本地图片 / SVG / 文件夹 / ZIP 包，或在画布中用<span class="text-slate-400">套索 / 魔棒 / AI抠图</span>选中区域一键入库
+          可直接从画布或图层列表拖拽元素到这里收藏，也可拖入本地图片 / SVG / ZIP 包，或用<span class="text-slate-400">套索 / 魔棒 / AI抠图</span>入库
         </p>
       </div>
 
@@ -451,11 +551,11 @@ function badgeLabel(item: AssetItem): string {
 
     <!-- Drop Cue -->
     <div
-      v-if="isDroppingFiles"
-      class="pointer-events-none absolute inset-2 rounded-xl border-2 border-dashed border-blue-400 bg-blue-500/10 flex items-center justify-center z-20"
+      v-if="showDropOverlay"
+      class="pointer-events-none absolute inset-2 rounded-xl border-2 border-dashed border-blue-400 bg-blue-500/10 flex items-center justify-center z-20 px-3"
     >
-      <span class="rounded-lg bg-slate-900/95 px-3 py-2 text-xs font-medium text-slate-300">
-        松开导入到当前素材库
+      <span class="rounded-lg bg-slate-900/95 border border-blue-500/40 px-3 py-2 text-xs font-medium text-blue-300 text-center shadow-lg">
+        {{ dropOverlayText }}
       </span>
     </div>
   </aside>
