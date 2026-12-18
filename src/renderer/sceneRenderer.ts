@@ -21,6 +21,7 @@ import {
 
 // Pooled scratch canvases for real-time Mosaic & Gaussian Blur masks
 let smallScratch: HTMLCanvasElement | null = null;
+let scrambleScratch: HTMLCanvasElement | null = null;
 let effectScratch: HTMLCanvasElement | null = null;
 let maskScratch: HTMLCanvasElement | null = null;
 
@@ -33,6 +34,106 @@ function ensureScratchCanvas(
   if (canvas.width < w) canvas.width = Math.max(w, 64);
   if (canvas.height < h) canvas.height = Math.max(h, 64);
   return canvas;
+}
+
+/** Fast deterministic 32-bit integer mixing (splitmix-style) for world-locked privacy PRNG */
+function hash2(a: number, b: number): number {
+  let h = (Math.imul(a ^ 0x9e3779b9, 0x85ebca6b) ^ Math.imul(b ^ 0xc2b2ae35, 0x27d4eb2d)) >>> 0;
+  h ^= h >>> 15;
+  h = Math.imul(h, 0x2c1b3c6d) >>> 0;
+  h ^= h >>> 12;
+  h = Math.imul(h, 0x297a2d39) >>> 0;
+  h ^= h >>> 15;
+  return h >>> 0;
+}
+
+function hash3(seed: number, x: number, y: number): number {
+  return hash2(hash2(seed, x | 0), y | 0);
+}
+
+function makeMulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Applies anti-restoration spatial permutation + coarse quantization + luminance/chroma jitter
+ * onto a downsampled cell grid, defeating Depix exact-block lookup and disrupting AI spatial cues.
+ */
+function perturbMosaicGrid(
+  ctx: CanvasRenderingContext2D,
+  sw: number,
+  sh: number,
+  seed: number,
+  gxStart: number,
+  gyStart: number,
+  j: number,
+) {
+  const imgData = ctx.getImageData(0, 0, sw, sh);
+  const dst = imgData.data;
+  const src = new Uint8ClampedArray(dst);
+
+  const opaqueCells: number[] = [];
+  for (let i = 0; i < sw * sh; i++) {
+    if (src[i * 4 + 3] > 16) {
+      opaqueCells.push(i);
+    }
+  }
+  if (opaqueCells.length === 0) return;
+
+  const localRad = Math.max(1, Math.round(1 + j * 3));
+  const pGlobal = 0.35 * j * j;
+  const qStep = Math.max(1, Math.round(4 + 18 * j));
+  const lumAmp = 16 + 56 * j;
+  const chromaAmp = 8 + 26 * j;
+
+  for (let cy = 0; cy < sh; cy++) {
+    for (let cx = 0; cx < sw; cx++) {
+      const dstCellIdx = cy * sw + cx;
+      const dstOff = dstCellIdx * 4;
+      const origA = src[dstOff + 3];
+      if (origA === 0) continue;
+
+      const rng = makeMulberry32(hash3(seed, gxStart + cx, gyStart + cy));
+
+      let srcCellIdx = dstCellIdx;
+      if (rng() < pGlobal) {
+        srcCellIdx = opaqueCells[Math.floor(rng() * opaqueCells.length)];
+      } else {
+        const dx = Math.round((rng() * 2 - 1) * localRad);
+        const dy = Math.round((rng() * 2 - 1) * localRad);
+        const sx = Math.max(0, Math.min(sw - 1, cx + dx));
+        const sy = Math.max(0, Math.min(sh - 1, cy + dy));
+        const candIdx = sy * sw + sx;
+        if (src[candIdx * 4 + 3] > 16) {
+          srcCellIdx = candIdx;
+        }
+      }
+
+      const srcOff = srcCellIdx * 4;
+      const lumShift = (rng() * 2 - 1) * lumAmp;
+
+      const rQ = Math.round(src[srcOff] / qStep) * qStep;
+      const gQ = Math.round(src[srcOff + 1] / qStep) * qStep;
+      const bQ = Math.round(src[srcOff + 2] / qStep) * qStep;
+
+      const r = rQ + lumShift + (rng() * 2 - 1) * chromaAmp;
+      const g = gQ + lumShift + (rng() * 2 - 1) * chromaAmp;
+      const b = bQ + lumShift + (rng() * 2 - 1) * chromaAmp;
+
+      dst[dstOff] = r < 0 ? 0 : r > 255 ? 255 : Math.round(r);
+      dst[dstOff + 1] = g < 0 ? 0 : g > 255 ? 255 : Math.round(g);
+      dst[dstOff + 2] = b < 0 ? 0 : b > 255 ? 255 : Math.round(b);
+      dst[dstOff + 3] = origA;
+    }
+  }
+
+  ctx.putImageData(imgData, 0, 0);
 }
 
 function drawRoundedRectPath(
@@ -296,71 +397,145 @@ function renderMosaicLayerOnComposite(
   const extraWorld =
     layer.maskKind === 'brush' ? (layer.brushSize ?? 24) * 1.2 + 4 : 4;
 
-  const blockPx = Math.max(2, Math.round(layer.intensity * scale));
-  let rx = Math.max(0, Math.floor((aabb.minX - extraWorld) * scale));
-  let ry = Math.max(0, Math.floor((aabb.minY - extraWorld) * scale));
+  const rx0 = Math.max(0, Math.floor((aabb.minX - extraWorld) * scale));
+  const ry0 = Math.max(0, Math.floor((aabb.minY - extraWorld) * scale));
   const rx2 = Math.min(W, Math.ceil((aabb.maxX + extraWorld) * scale));
   const ry2 = Math.min(H, Math.ceil((aabb.maxY + extraWorld) * scale));
 
-  if (layer.mode === 'pixelate') {
-    // Phase-lock mosaic grid to artboard origin so dragging the box doesn't swim!
-    rx = Math.floor(rx / blockPx) * blockPx;
-    ry = Math.floor(ry / blockPx) * blockPx;
-  }
+  if (rx2 - rx0 <= 1 || ry2 - ry0 <= 1) return;
 
-  const rw = Math.min(W - rx, Math.ceil((rx2 - rx) / (layer.mode === 'pixelate' ? blockPx : 1)) * (layer.mode === 'pixelate' ? blockPx : 1));
-  const rh = Math.min(H - ry, Math.ceil((ry2 - ry) / (layer.mode === 'pixelate' ? blockPx : 1)) * (layer.mode === 'pixelate' ? blockPx : 1));
+  const j = Math.max(0, Math.min(1, (layer.privacyJitter ?? 0) / 100));
+  const seed = (layer.privacySeed ?? 1337) >>> 0;
 
-  if (rw <= 1 || rh <= 1) return;
+  let effX = rx0;
+  let effY = ry0;
+  let effW = rx2 - rx0;
+  let effH = ry2 - ry0;
 
-  effectScratch = ensureScratchCanvas(effectScratch, rw, rh);
-  const effectCtx = effectScratch.getContext('2d')!;
-  effectCtx.setTransform(1, 0, 0, 1, 0, 0);
-  effectCtx.filter = 'none';
-  effectCtx.globalCompositeOperation = 'source-over';
-  effectCtx.clearRect(0, 0, rw, rh);
+  if (layer.mode === 'solid') {
+    effectScratch = ensureScratchCanvas(effectScratch, effW, effH);
+    const effectCtx = effectScratch.getContext('2d')!;
+    effectCtx.setTransform(1, 0, 0, 1, 0, 0);
+    effectCtx.filter = 'none';
+    effectCtx.globalCompositeOperation = 'source-over';
+    effectCtx.fillStyle = layer.solidColor || '#161616';
+    effectCtx.fillRect(0, 0, effW, effH);
+  } else if (layer.mode === 'pixelate') {
+    const blockPx = Math.max(2, Math.round(layer.intensity * scale));
+    const phaseX =
+      j > 0 ? Math.floor(((hash2(seed, 0x9e3779b1) >>> 0) / 0x100000000) * blockPx) : 0;
+    const phaseY =
+      j > 0 ? Math.floor(((hash2(seed, 0x85ebca77) >>> 0) / 0x100000000) * blockPx) : 0;
 
-  if (layer.mode === 'pixelate') {
-    const sw = Math.max(1, Math.round(rw / blockPx));
-    const sh = Math.max(1, Math.round(rh / blockPx));
-    smallScratch = ensureScratchCanvas(smallScratch, sw, sh);
-    const smallCtx = smallScratch.getContext('2d')!;
-    smallCtx.imageSmoothingEnabled = true;
-    smallCtx.clearRect(0, 0, sw, sh);
-    smallCtx.drawImage(compCanvas, rx, ry, rw, rh, 0, 0, sw, sh);
+    // World-locked grid with optional secret sub-block phase offset (zero swim when dragging!)
+    const gxStart = Math.floor((rx0 - phaseX) / blockPx);
+    const gyStart = Math.floor((ry0 - phaseY) / blockPx);
+    const gxEnd = Math.ceil((rx2 - phaseX) / blockPx);
+    const gyEnd = Math.ceil((ry2 - phaseY) / blockPx);
+    const sw = Math.max(1, gxEnd - gxStart);
+    const sh = Math.max(1, gyEnd - gyStart);
 
+    effX = gxStart * blockPx + phaseX;
+    effY = gyStart * blockPx + phaseY;
+    effW = sw * blockPx;
+    effH = sh * blockPx;
+
+    scrambleScratch = ensureScratchCanvas(scrambleScratch, sw, sh);
+    const scrambleCtx = scrambleScratch.getContext('2d', { willReadFrequently: true })!;
+    scrambleCtx.setTransform(1, 0, 0, 1, 0, 0);
+    scrambleCtx.imageSmoothingEnabled = true;
+    scrambleCtx.clearRect(0, 0, sw, sh);
+    if (artboard.backgroundType === 'solid') {
+      scrambleCtx.fillStyle = artboard.backgroundColor;
+      scrambleCtx.fillRect(0, 0, sw, sh);
+    }
+
+    const srcX = Math.max(0, effX);
+    const srcY = Math.max(0, effY);
+    const srcX2 = Math.min(W, effX + effW);
+    const srcY2 = Math.min(H, effY + effH);
+    if (srcX2 > srcX && srcY2 > srcY) {
+      scrambleCtx.drawImage(
+        compCanvas,
+        srcX,
+        srcY,
+        srcX2 - srcX,
+        srcY2 - srcY,
+        (srcX - effX) / blockPx,
+        (srcY - effY) / blockPx,
+        (srcX2 - srcX) / blockPx,
+        (srcY2 - srcY) / blockPx,
+      );
+    }
+
+    if (j > 0) {
+      perturbMosaicGrid(scrambleCtx, sw, sh, seed, gxStart, gyStart, j);
+    }
+
+    effectScratch = ensureScratchCanvas(effectScratch, effW, effH);
+    const effectCtx = effectScratch.getContext('2d')!;
+    effectCtx.setTransform(1, 0, 0, 1, 0, 0);
+    effectCtx.filter = 'none';
+    effectCtx.globalCompositeOperation = 'source-over';
+    effectCtx.clearRect(0, 0, effW, effH);
     effectCtx.imageSmoothingEnabled = false;
-    effectCtx.drawImage(smallScratch, 0, 0, sw, sh, 0, 0, rw, rh);
+    effectCtx.drawImage(scrambleScratch, 0, 0, sw, sh, 0, 0, effW, effH);
     effectCtx.imageSmoothingEnabled = true;
   } else {
-    // Gaussian blur with padded source sampling to prevent transparent edge halo
+    // Gaussian blur with padded source sampling + pre-blur spatial scrambling when privacyJitter > 0
     const blurPx = Math.max(1, layer.intensity * scale);
     const pad = Math.ceil(blurPx * 2.2);
-    const pw = rw + pad * 2;
-    const ph = rh + pad * 2;
+    const pw = effW + pad * 2;
+    const ph = effH + pad * 2;
     smallScratch = ensureScratchCanvas(smallScratch, pw, ph);
     const padCtx = smallScratch.getContext('2d')!;
+    padCtx.setTransform(1, 0, 0, 1, 0, 0);
     padCtx.clearRect(0, 0, pw, ph);
     if (artboard.backgroundType === 'solid') {
       padCtx.fillStyle = artboard.backgroundColor;
       padCtx.fillRect(0, 0, pw, ph);
     }
-    const sx = Math.max(0, rx - pad);
-    const sy = Math.max(0, ry - pad);
-    const sx2 = Math.min(W, rx + rw + pad);
-    const sy2 = Math.min(H, ry + rh + pad);
+    const sx = Math.max(0, effX - pad);
+    const sy = Math.max(0, effY - pad);
+    const sx2 = Math.min(W, effX + effW + pad);
+    const sy2 = Math.min(H, effY + effH + pad);
     padCtx.drawImage(
       compCanvas,
       sx,
       sy,
       sx2 - sx,
       sy2 - sy,
-      sx - (rx - pad),
-      sy - (ry - pad),
+      sx - (effX - pad),
+      sy - (effY - pad),
       sx2 - sx,
       sy2 - sy,
     );
 
+    if (j > 0) {
+      const cellPx = Math.max(4, Math.round(Math.max(6, blurPx) * (0.45 + 0.55 * j)));
+      const gw = Math.max(1, Math.ceil(effW / cellPx));
+      const gh = Math.max(1, Math.ceil(effH / cellPx));
+      const gxStart = Math.floor(effX / cellPx);
+      const gyStart = Math.floor(effY / cellPx);
+
+      scrambleScratch = ensureScratchCanvas(scrambleScratch, gw, gh);
+      const scrambleCtx = scrambleScratch.getContext('2d', { willReadFrequently: true })!;
+      scrambleCtx.setTransform(1, 0, 0, 1, 0, 0);
+      scrambleCtx.imageSmoothingEnabled = true;
+      scrambleCtx.clearRect(0, 0, gw, gh);
+      scrambleCtx.drawImage(smallScratch, pad, pad, effW, effH, 0, 0, gw, gh);
+
+      perturbMosaicGrid(scrambleCtx, gw, gh, seed, gxStart, gyStart, j);
+
+      padCtx.imageSmoothingEnabled = true;
+      padCtx.drawImage(scrambleScratch, 0, 0, gw, gh, pad, pad, effW, effH);
+    }
+
+    effectScratch = ensureScratchCanvas(effectScratch, effW, effH);
+    const effectCtx = effectScratch.getContext('2d')!;
+    effectCtx.setTransform(1, 0, 0, 1, 0, 0);
+    effectCtx.globalCompositeOperation = 'source-over';
+    effectCtx.clearRect(0, 0, effW, effH);
     effectCtx.filter = `blur(${blurPx}px)`;
     effectCtx.drawImage(smallScratch, 0, 0, pw, ph, -pad, -pad, pw, ph);
     effectCtx.filter = 'none';
@@ -378,17 +553,17 @@ function renderMosaicLayerOnComposite(
     compCtx.clip();
 
     compCtx.setTransform(1, 0, 0, 1, 0, 0);
-    compCtx.drawImage(effectScratch, 0, 0, rw, rh, rx, ry, rw, rh);
+    compCtx.drawImage(effectScratch!, 0, 0, effW, effH, effX, effY, effW, effH);
     compCtx.restore();
   } else if (layer.maskKind === 'brush' && layer.points && layer.points.length > 0) {
-    maskScratch = ensureScratchCanvas(maskScratch, rw, rh);
+    maskScratch = ensureScratchCanvas(maskScratch, effW, effH);
     const maskCtx = maskScratch.getContext('2d')!;
     maskCtx.setTransform(1, 0, 0, 1, 0, 0);
     maskCtx.globalCompositeOperation = 'source-over';
-    maskCtx.clearRect(0, 0, rw, rh);
+    maskCtx.clearRect(0, 0, effW, effH);
 
     maskCtx.save();
-    maskCtx.translate(-rx, -ry);
+    maskCtx.translate(-effX, -effY);
     maskCtx.scale(scale, scale);
     maskCtx.translate(layer.x, layer.y);
     maskCtx.rotate(layer.rotation * DEG_TO_RAD);
@@ -417,12 +592,12 @@ function renderMosaicLayerOnComposite(
     maskCtx.restore();
 
     maskCtx.globalCompositeOperation = 'source-in';
-    maskCtx.drawImage(effectScratch, 0, 0, rw, rh, 0, 0, rw, rh);
+    maskCtx.drawImage(effectScratch!, 0, 0, effW, effH, 0, 0, effW, effH);
     maskCtx.globalCompositeOperation = 'source-over';
 
     compCtx.save();
     compCtx.globalAlpha = layer.opacity;
-    compCtx.drawImage(maskScratch, 0, 0, rw, rh, rx, ry, rw, rh);
+    compCtx.drawImage(maskScratch, 0, 0, effW, effH, effX, effY, effW, effH);
     compCtx.restore();
   }
 }

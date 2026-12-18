@@ -104,6 +104,8 @@ export const editorState = reactive({
     mosaicMode: 'pixelate',
     mosaicIntensity: 18,
     mosaicBrushSize: 36,
+    mosaicPrivacyJitter: 60,
+    mosaicSolidColor: '#161616',
     wandTolerance: 32,
     wandContiguous: true,
     wandFeather: 1,
@@ -885,6 +887,15 @@ export function deleteSelectedLayers() {
   }
 }
 
+export function generatePrivacySeed(): number {
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const buf = new Uint32Array(1);
+    crypto.getRandomValues(buf);
+    return (buf[0] >>> 0) || 1;
+  }
+  return (Math.floor(Math.random() * 0xffffffff) >>> 0) || 1;
+}
+
 export function duplicateSelectedLayers() {
   const targets = selectedLayers.value;
   if (targets.length === 0) return;
@@ -897,6 +908,9 @@ export function duplicateSelectedLayers() {
     copy.y += 24;
     copy.locked = false;
     copy.isBackground = false;
+    if (copy.type === 'mosaic') {
+      copy.privacySeed = generatePrivacySeed();
+    }
     editorState.layers.push(copy);
     newIds.push(copy.id);
   }
@@ -920,6 +934,9 @@ export function pasteFromInternalClipboard(): boolean {
     copy.y += 28;
     copy.locked = false;
     copy.isBackground = false;
+    if (copy.type === 'mosaic') {
+      copy.privacySeed = generatePrivacySeed();
+    }
     editorState.layers.push(copy);
     newIds.push(copy.id);
   }

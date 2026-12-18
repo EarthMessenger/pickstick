@@ -133,11 +133,19 @@ export interface FreehandLayer extends LayerBase {
   strokeStyle: 'solid' | 'dashed';
 }
 
+export type MosaicMode = 'pixelate' | 'blur' | 'solid';
+
 export interface MosaicLayer extends LayerBase {
   type: 'mosaic';
-  mode: 'pixelate' | 'blur';
+  mode: MosaicMode;
   /** Block size in px (for pixelate) or blur radius in px (for blur) */
   intensity: number;
+  /** Anti-restoration random perturbation strength 0..100 (spatial shuffle + color/phase jitter) */
+  privacyJitter?: number;
+  /** Per-layer cryptographic random seed for deterministic, flicker-free privacy perturbation */
+  privacySeed?: number;
+  /** Opaque redaction fill color when mode === 'solid' */
+  solidColor?: string;
   maskKind: 'rect' | 'brush';
   /** Only used when maskKind === 'brush' */
   points?: Point[];
@@ -202,9 +210,11 @@ export interface ToolDefaults {
   textStrokeWidth: number;
   textBgEnabled: boolean;
   textBgColor: string;
-  mosaicMode: 'pixelate' | 'blur';
+  mosaicMode: MosaicMode;
   mosaicIntensity: number;
   mosaicBrushSize: number;
+  mosaicPrivacyJitter: number;
+  mosaicSolidColor: string;
   wandTolerance: number;
   wandContiguous: boolean;
   wandFeather: number;

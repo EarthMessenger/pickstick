@@ -13,6 +13,8 @@ import {
   Lock,
   Maximize2,
   Pencil,
+  ShieldCheck,
+  Shuffle,
   Sparkles,
   Trash2,
   Unlock,
@@ -23,6 +25,8 @@ import type {
   ControlHandleKind,
   EditorLayer,
   LineShapeLayer,
+  MosaicLayer,
+  MosaicMode,
   TextLayer,
 } from '@/types/editor';
 import {
@@ -31,6 +35,7 @@ import {
   editorState,
   expandArtboardPadding,
   fitArtboardToSelectedImage,
+  generatePrivacySeed,
   getControlHandleLabel,
   moveLayerToVisualSlot,
   nudgeActiveSelectionOrHandle,
@@ -396,6 +401,39 @@ function snapLayerToArtboardEdge(
   pushHistory();
 }
 
+const SOLID_REDACT_COLORS = ['#161616', '#383838', '#737373', '#d4d4d4', '#ffffff'];
+
+function setSelectedMosaicMode(layer: MosaicLayer, mode: MosaicMode) {
+  layer.mode = mode;
+  if (mode === 'solid' && !layer.solidColor) {
+    layer.solidColor = editorState.toolDefaults.mosaicSolidColor;
+  }
+  if (!layer.customNamed) {
+    if (mode === 'blur') {
+      layer.name = layer.maskKind === 'brush' ? '涂抹高斯模糊' : '高斯模糊区域';
+    } else if (mode === 'solid') {
+      layer.name = layer.maskKind === 'brush' ? '涂抹纯色遮挡' : '纯色遮挡区域';
+    } else {
+      layer.name = layer.maskKind === 'brush' ? '涂抹马赛克' : '马赛克区域';
+    }
+  }
+  pushHistory();
+}
+
+function rerollMosaicPrivacySeed(layer: MosaicLayer) {
+  layer.privacySeed = generatePrivacySeed();
+  if ((layer.privacyJitter ?? 0) === 0) {
+    layer.privacyJitter = 60;
+  }
+  pushHistory();
+}
+
+function getPrivacyJitterHint(jitter: number): string {
+  if (jitter <= 0) return '当前无扰动（经典算法，存在 Depix / AI 还原风险）';
+  if (jitter < 45) return '轻度随机扰动：破坏精确匹配，敏感文字建议 ≥ 50%';
+  return '高安全随机扰动：位置打乱 + 色彩扰动，有效抵抗还原与 AI 猜测';
+}
+
 function layerTypeBadge(layer: EditorLayer): string {
   switch (layer.type) {
     case 'image':
@@ -413,7 +451,7 @@ function layerTypeBadge(layer: EditorLayer): string {
     case 'freehand':
       return '手绘';
     case 'mosaic':
-      return layer.mode === 'blur' ? '模糊' : '马赛克';
+      return layer.mode === 'blur' ? '模糊' : layer.mode === 'solid' ? '遮挡' : '马赛克';
   }
 }
 </script>
@@ -1222,66 +1260,145 @@ function layerTypeBadge(layer: EditorLayer): string {
           </div>
         </div>
 
-        <!-- Dynamic Mosaic / Gaussian Blur Layer Properties -->
+        <!-- Dynamic Mosaic / Gaussian Blur / Solid Redaction Layer Properties -->
         <div v-if="primarySelectedLayer.type === 'mosaic'" class="space-y-2.5 pt-2 border-t border-slate-800/80">
-          <div class="flex items-center justify-between">
-            <span class="text-slate-400">打码模式</span>
-            <div class="flex items-center gap-1 bg-slate-800 rounded-lg p-0.5">
+          <div class="flex items-center justify-between gap-1.5">
+            <span class="text-slate-400 shrink-0">打码模式</span>
+            <div class="flex items-center gap-0.5 bg-slate-800 rounded-lg p-0.5">
               <button
                 type="button"
-                class="px-2.5 py-0.5 rounded cursor-pointer"
+                class="px-2 py-0.5 rounded cursor-pointer transition"
                 :class="
                   primarySelectedLayer.mode === 'pixelate'
                     ? 'bg-blue-600 text-white'
-                    : 'text-slate-300'
+                    : 'text-slate-300 hover:text-slate-50'
                 "
-                @click="
-                  primarySelectedLayer.mode = 'pixelate';
-                  if (!primarySelectedLayer.customNamed) {
-                    primarySelectedLayer.name =
-                      primarySelectedLayer.maskKind === 'brush' ? '涂抹马赛克' : '马赛克区域';
-                  }
-                  pushHistory();
-                "
+                @click="setSelectedMosaicMode(primarySelectedLayer, 'pixelate')"
               >
-                像素马赛克
+                马赛克
               </button>
               <button
                 type="button"
-                class="px-2.5 py-0.5 rounded cursor-pointer"
+                class="px-2 py-0.5 rounded cursor-pointer transition"
                 :class="
                   primarySelectedLayer.mode === 'blur'
                     ? 'bg-blue-600 text-white'
-                    : 'text-slate-300'
+                    : 'text-slate-300 hover:text-slate-50'
                 "
-                @click="
-                  primarySelectedLayer.mode = 'blur';
-                  if (!primarySelectedLayer.customNamed) {
-                    primarySelectedLayer.name =
-                      primarySelectedLayer.maskKind === 'brush' ? '涂抹高斯模糊' : '高斯模糊区域';
-                  }
-                  pushHistory();
-                "
+                @click="setSelectedMosaicMode(primarySelectedLayer, 'blur')"
               >
-                高斯模糊
+                模糊
+              </button>
+              <button
+                type="button"
+                class="px-2 py-0.5 rounded cursor-pointer transition"
+                :class="
+                  primarySelectedLayer.mode === 'solid'
+                    ? 'bg-blue-600 text-white'
+                    : 'text-slate-300 hover:text-slate-50'
+                "
+                title="完全纯色覆盖，零信息泄露"
+                @click="setSelectedMosaicMode(primarySelectedLayer, 'solid')"
+              >
+                纯色
               </button>
             </div>
           </div>
 
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-slate-400">
-              {{ primarySelectedLayer.mode === 'pixelate' ? '像素格大小' : '模糊强度' }}
-              ({{ primarySelectedLayer.intensity }})
-            </span>
-            <input
-              v-model.number="primarySelectedLayer.intensity"
-              type="range"
-              min="3"
-              max="64"
-              class="w-28 accent-blue-400"
-              @change="pushHistory()"
-            />
-          </div>
+          <template v-if="primarySelectedLayer.mode !== 'solid'">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-slate-400">
+                {{ primarySelectedLayer.mode === 'pixelate' ? '像素格大小' : '模糊强度' }}
+                ({{ primarySelectedLayer.intensity }})
+              </span>
+              <input
+                v-model.number="primarySelectedLayer.intensity"
+                type="range"
+                min="3"
+                max="64"
+                class="w-28 accent-blue-400"
+                @change="pushHistory()"
+              />
+            </div>
+
+            <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-2 space-y-1.5">
+              <div class="flex items-center justify-between gap-1.5">
+                <div class="flex items-center gap-1 text-slate-300 font-medium">
+                  <ShieldCheck class="w-3.5 h-3.5 text-blue-400 shrink-0" />
+                  <span>防还原扰动 ({{ primarySelectedLayer.privacyJitter ?? 0 }}%)</span>
+                </div>
+                <button
+                  type="button"
+                  class="flex items-center gap-0.5 rounded bg-slate-800 hover:bg-slate-700 px-1.5 py-0.5 text-[11px] text-slate-200 transition cursor-pointer"
+                  title="重新随机生成一组打乱扰动（防逆向还原）"
+                  @click="rerollMosaicPrivacySeed(primarySelectedLayer)"
+                >
+                  <Shuffle class="w-3 h-3 text-blue-400" />
+                  <span>重排</span>
+                </button>
+              </div>
+              <input
+                :value="primarySelectedLayer.privacyJitter ?? 0"
+                type="range"
+                min="0"
+                max="100"
+                class="w-full accent-blue-400"
+                @input="
+                  primarySelectedLayer.privacyJitter = Number(($event.target as HTMLInputElement).value);
+                  if (!primarySelectedLayer.privacySeed) {
+                    primarySelectedLayer.privacySeed = generatePrivacySeed();
+                  }
+                "
+                @change="pushHistory()"
+              />
+              <p class="text-[10px] leading-snug text-slate-400">
+                {{ getPrivacyJitterHint(primarySelectedLayer.privacyJitter ?? 0) }}
+              </p>
+            </div>
+          </template>
+
+          <template v-else>
+            <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-2 space-y-2">
+              <div class="flex items-center justify-between">
+                <span class="text-slate-300 font-medium flex items-center gap-1">
+                  <ShieldCheck class="w-3.5 h-3.5 text-blue-400" />
+                  <span>纯色遮挡颜色</span>
+                </span>
+                <input
+                  :value="primarySelectedLayer.solidColor || '#161616'"
+                  type="color"
+                  class="h-6 w-8 rounded bg-transparent cursor-pointer"
+                  @input="
+                    primarySelectedLayer.solidColor = ($event.target as HTMLInputElement).value;
+                    editorState.toolDefaults.mosaicSolidColor = primarySelectedLayer.solidColor;
+                  "
+                  @change="pushHistory()"
+                />
+              </div>
+              <div class="flex items-center gap-1.5">
+                <button
+                  v-for="c in SOLID_REDACT_COLORS"
+                  :key="c"
+                  type="button"
+                  class="h-5 w-5 rounded border border-slate-600/80 cursor-pointer transition hover:scale-105"
+                  :class="
+                    (primarySelectedLayer.solidColor || '#161616').toLowerCase() === c
+                      ? 'ring-2 ring-blue-400 ring-offset-1 ring-offset-slate-900'
+                      : ''
+                  "
+                  :style="{ backgroundColor: c }"
+                  @click="
+                    primarySelectedLayer.solidColor = c;
+                    editorState.toolDefaults.mosaicSolidColor = c;
+                    pushHistory();
+                  "
+                />
+              </div>
+              <p class="text-[10px] leading-snug text-slate-400">
+                完全覆盖原像素（零信息泄露），适合密码、密钥、证件号等高敏感信息
+              </p>
+            </div>
+          </template>
 
           <div
             v-if="primarySelectedLayer.maskKind === 'brush'"
@@ -1549,16 +1666,16 @@ function layerTypeBadge(layer: EditorLayer): string {
             />
           </div>
 
-          <div class="flex items-center justify-between">
-            <span class="text-slate-400">打码默认效果</span>
-            <div class="flex items-center gap-1 bg-slate-800 rounded-lg p-0.5">
+          <div class="flex items-center justify-between gap-1.5">
+            <span class="text-slate-400 shrink-0">打码效果</span>
+            <div class="flex items-center gap-0.5 bg-slate-800 rounded-lg p-0.5">
               <button
                 type="button"
                 class="px-2 py-0.5 rounded cursor-pointer"
                 :class="
                   editorState.toolDefaults.mosaicMode === 'pixelate'
                     ? 'bg-blue-600 text-white'
-                    : 'text-slate-400'
+                    : 'text-slate-400 hover:text-slate-200'
                 "
                 @click="editorState.toolDefaults.mosaicMode = 'pixelate'"
               >
@@ -1570,23 +1687,58 @@ function layerTypeBadge(layer: EditorLayer): string {
                 :class="
                   editorState.toolDefaults.mosaicMode === 'blur'
                     ? 'bg-blue-600 text-white'
-                    : 'text-slate-400'
+                    : 'text-slate-400 hover:text-slate-200'
                 "
                 @click="editorState.toolDefaults.mosaicMode = 'blur'"
               >
-                高斯模糊
+                模糊
+              </button>
+              <button
+                type="button"
+                class="px-2 py-0.5 rounded cursor-pointer"
+                :class="
+                  editorState.toolDefaults.mosaicMode === 'solid'
+                    ? 'bg-blue-600 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                "
+                title="纯色完全遮挡（零信息泄露）"
+                @click="editorState.toolDefaults.mosaicMode = 'solid'"
+              >
+                纯色
               </button>
             </div>
           </div>
 
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-slate-400">打码强度 ({{ editorState.toolDefaults.mosaicIntensity }})</span>
+          <template v-if="editorState.toolDefaults.mosaicMode !== 'solid'">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-slate-400">打码强度 ({{ editorState.toolDefaults.mosaicIntensity }})</span>
+              <input
+                v-model.number="editorState.toolDefaults.mosaicIntensity"
+                type="range"
+                min="4"
+                max="60"
+                class="w-28 accent-blue-400"
+              />
+            </div>
+
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-slate-400">防还原扰动 ({{ editorState.toolDefaults.mosaicPrivacyJitter }}%)</span>
+              <input
+                v-model.number="editorState.toolDefaults.mosaicPrivacyJitter"
+                type="range"
+                min="0"
+                max="100"
+                class="w-28 accent-blue-400"
+              />
+            </div>
+          </template>
+
+          <div v-else class="flex items-center justify-between">
+            <span class="text-slate-400">遮挡颜色</span>
             <input
-              v-model.number="editorState.toolDefaults.mosaicIntensity"
-              type="range"
-              min="4"
-              max="60"
-              class="w-28 accent-blue-400"
+              v-model="editorState.toolDefaults.mosaicSolidColor"
+              type="color"
+              class="h-6 w-8 rounded bg-transparent cursor-pointer"
             />
           </div>
 

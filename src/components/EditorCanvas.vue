@@ -42,6 +42,7 @@ import {
   canvasDragCollectState,
   editorState,
   fitViewportToArtboard,
+  generatePrivacySeed,
   getControlHandleLabel,
   initBlankProject,
   initProjectWithBackgroundImage,
@@ -1231,7 +1232,12 @@ function onPointerDown(e: PointerEvent) {
       const ml: MosaicLayer = {
         id,
         type: 'mosaic',
-        name: d.mosaicMode === 'blur' ? '高斯模糊区域' : '马赛克区域',
+        name:
+          d.mosaicMode === 'blur'
+            ? '高斯模糊区域'
+            : d.mosaicMode === 'solid'
+              ? '纯色遮挡区域'
+              : '马赛克区域',
         x: world.x,
         y: world.y,
         width: 2,
@@ -1244,6 +1250,9 @@ function onPointerDown(e: PointerEvent) {
         locked: false,
         mode: d.mosaicMode,
         intensity: d.mosaicIntensity,
+        privacyJitter: d.mosaicPrivacyJitter,
+        privacySeed: generatePrivacySeed(),
+        solidColor: d.mosaicSolidColor,
         maskKind: 'rect',
       };
       editorState.layers.push(ml);
@@ -1321,7 +1330,12 @@ function onPointerDown(e: PointerEvent) {
     const mb: MosaicLayer = {
       id,
       type: 'mosaic',
-      name: d.mosaicMode === 'blur' ? '涂抹高斯模糊' : '涂抹马赛克',
+      name:
+        d.mosaicMode === 'blur'
+          ? '涂抹高斯模糊'
+          : d.mosaicMode === 'solid'
+            ? '涂抹纯色遮挡'
+            : '涂抹马赛克',
       x: world.x,
       y: world.y,
       width: 16,
@@ -1338,6 +1352,9 @@ function onPointerDown(e: PointerEvent) {
       locked: false,
       mode: d.mosaicMode,
       intensity: d.mosaicIntensity,
+      privacyJitter: d.mosaicPrivacyJitter,
+      privacySeed: generatePrivacySeed(),
+      solidColor: d.mosaicSolidColor,
       maskKind: 'brush',
     };
     editorState.layers.push(mb);
