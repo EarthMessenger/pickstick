@@ -302,7 +302,7 @@ function badgeLabel(item: AssetItem): string {
   <aside
     data-asset-library-panel="true"
     :inert="!editorState.leftSidebarOpen"
-    class="absolute left-0 top-0 bottom-0 z-20 w-64 border-r border-slate-800/90 bg-slate-900/95 backdrop-blur-sm flex flex-col select-none transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform"
+    class="absolute left-0 top-0 bottom-0 z-20 w-64 border-r border-slate-800/90 bg-slate-900 flex flex-col select-none transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform"
     :class="
       editorState.leftSidebarOpen
         ? 'translate-x-0 sidebar-open-shadow'

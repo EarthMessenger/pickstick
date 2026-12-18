@@ -14,10 +14,13 @@ import {
   deleteSelectedLayers,
   duplicateSelectedLayers,
   editorState,
+  fitViewportToArtboard,
   initProjectWithBackgroundImage,
+  LEFT_SIDEBAR_WIDTH,
   nudgeActiveSelectionOrHandle,
   pasteFromInternalClipboard,
   redo,
+  RIGHT_SIDEBAR_WIDTH,
   showToast,
   undo,
 } from '@/store/editor';
@@ -72,6 +75,30 @@ function onGlobalKeyDown(e: KeyboardEvent) {
   if (mod && e.key.toLowerCase() === 'c') {
     copySelectedToInternalClipboard();
     return;
+  }
+
+  if (mod && editorState.hasProject && !editorState.externalCutoutOpen) {
+    if (e.key === '0') {
+      e.preventDefault();
+      fitViewportToArtboard();
+      return;
+    }
+    if (e.key === '=' || e.key === '+' || e.key === '-') {
+      e.preventDefault();
+      const factor = e.key === '-' ? 1 / 1.2 : 1.2;
+      const prevZoom = editorState.viewport.zoom;
+      const nextZoom = Math.max(0.05, Math.min(12, prevZoom * factor));
+      const leftInset = editorState.leftSidebarOpen ? LEFT_SIDEBAR_WIDTH : 0;
+      const rightInset = editorState.rightSidebarOpen ? RIGHT_SIDEBAR_WIDTH : 0;
+      const cx = leftInset + (editorState.viewport.containerWidth - leftInset - rightInset) / 2;
+      const cy = editorState.viewport.containerHeight / 2;
+      const wx = (cx - editorState.viewport.panX) / prevZoom;
+      const wy = (cy - editorState.viewport.panY) / prevZoom;
+      editorState.viewport.zoom = nextZoom;
+      editorState.viewport.panX = cx - wx * nextZoom;
+      editorState.viewport.panY = cy - wy * nextZoom;
+      return;
+    }
   }
 
   const isCutoutMode = editorState.activeTool.startsWith('cutout-');

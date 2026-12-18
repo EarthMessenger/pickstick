@@ -459,7 +459,7 @@ function layerTypeBadge(layer: EditorLayer): string {
 <template>
   <aside
     :inert="!editorState.rightSidebarOpen"
-    class="absolute right-0 top-0 bottom-0 z-20 w-[272px] border-l border-slate-800/90 bg-slate-900/95 backdrop-blur-sm flex flex-col text-xs select-none transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform"
+    class="absolute right-0 top-0 bottom-0 z-20 w-[272px] border-l border-slate-800/90 bg-slate-900 flex flex-col text-xs select-none transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform"
     :class="
       editorState.rightSidebarOpen
         ? 'translate-x-0 sidebar-open-shadow'

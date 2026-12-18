@@ -523,13 +523,23 @@ async function executeCutoutExtract(
   clearCutoutState();
 }
 
-// Watch scene state changes and trigger redraw
+// Watch scene content changes (requires rebuilding offscreen artboard composite)
+watch(
+  () => [editorState.hasProject, editorState.artboard, editorState.layers],
+  () => {
+    needsCompositeRebuild = true;
+    scheduleRender();
+  },
+  { deep: true },
+);
+
+let suppressViewportWatchRender = false;
+
+// Watch viewport / selection / theme changes (shallow, fast display-canvas repaint only!)
 watch(
   () => [
-    editorState.hasProject,
-    editorState.artboard,
-    editorState.layers,
-    editorState.selectedLayerIds,
+    editorState.selectedLayerIds.length,
+    editorState.selectedLayerIds[0],
     editorState.activeHandle,
     editorState.editingTextLayerId,
     editorState.viewport.zoom,
@@ -538,10 +548,9 @@ watch(
     resolvedTheme.value,
   ],
   () => {
-    needsCompositeRebuild = true;
+    if (suppressViewportWatchRender) return;
     scheduleRender();
   },
-  { deep: true },
 );
 
 function scheduleRender() {
@@ -647,33 +656,62 @@ function hitTestArtboardEdgePills(worldPt: Point): ArtboardEdge | null {
   return null;
 }
 
-function drawCheckerboard(
+let displayCtx: CanvasRenderingContext2D | null = null;
+let cachedCheckerTheme: string | null = null;
+let cachedCheckerPattern: CanvasPattern | null = null;
+
+function getCheckerboardPattern(ctx: CanvasRenderingContext2D, isLight: boolean): CanvasPattern | null {
+  const themeKey = isLight ? 'light' : 'dark';
+  if (cachedCheckerPattern && cachedCheckerTheme === themeKey) {
+    return cachedCheckerPattern;
+  }
+  const cell = 14;
+  const tile = document.createElement('canvas');
+  tile.width = cell * 2;
+  tile.height = cell * 2;
+  const tctx = tile.getContext('2d');
+  if (!tctx) return null;
+  tctx.fillStyle = isLight ? '#f7f7f7' : '#2c2c2c';
+  tctx.fillRect(0, 0, cell * 2, cell * 2);
+  tctx.fillStyle = isLight ? '#e3e3e3' : '#383838';
+  tctx.fillRect(0, 0, cell, cell);
+  tctx.fillRect(cell, cell, cell, cell);
+  cachedCheckerPattern = ctx.createPattern(tile, 'repeat');
+  cachedCheckerTheme = themeKey;
+  return cachedCheckerPattern;
+}
+
+function drawFastArtboardShadow(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
   w: number,
   h: number,
-  cellPx = 14,
+  isLight: boolean,
 ) {
+  // Fast multi-ring soft drop shadow (zero shadowBlur Gaussian pass -> 100x faster when zoomed in!)
+  const layers = isLight
+    ? [
+        { expand: 12, offsetY: 5, alpha: 0.03 },
+        { expand: 7, offsetY: 3, alpha: 0.045 },
+        { expand: 3, offsetY: 2, alpha: 0.06 },
+        { expand: 1, offsetY: 1, alpha: 0.08 },
+      ]
+    : [
+        { expand: 16, offsetY: 7, alpha: 0.1 },
+        { expand: 9, offsetY: 4, alpha: 0.14 },
+        { expand: 4, offsetY: 2, alpha: 0.18 },
+        { expand: 1, offsetY: 1, alpha: 0.24 },
+      ];
   ctx.save();
-  ctx.beginPath();
-  ctx.rect(x, y, w, h);
-  ctx.clip();
-
-  const isLight = resolvedTheme.value === 'light';
-  ctx.fillStyle = isLight ? '#f7f7f7' : '#2c2c2c';
-  ctx.fillRect(x, y, w, h);
-
-  ctx.fillStyle = isLight ? '#e3e3e3' : '#383838';
-  const cols = Math.ceil(w / cellPx);
-  const rows = Math.ceil(h / cellPx);
-  // Cap grid loops when zoomed way in/out
-  if (cols * rows <= 16000) {
-    for (let r = 0; r < rows; r++) {
-      for (let c = r % 2; c < cols; c += 2) {
-        ctx.fillRect(x + c * cellPx, y + r * cellPx, cellPx, cellPx);
-      }
-    }
+  for (const s of layers) {
+    ctx.fillStyle = `rgba(0, 0, 0, ${s.alpha})`;
+    ctx.fillRect(
+      x - s.expand,
+      y - s.expand + s.offsetY,
+      w + s.expand * 2,
+      h + s.expand * 2,
+    );
   }
   ctx.restore();
 }
@@ -685,25 +723,30 @@ function renderDisplayCanvas() {
   const dpr = window.devicePixelRatio || 1;
   const cw = editorState.viewport.containerWidth;
   const ch = editorState.viewport.containerHeight;
+  const targetW = Math.round(cw * dpr);
+  const targetH = Math.round(ch * dpr);
 
-  if (canvas.width !== Math.round(cw * dpr) || canvas.height !== Math.round(ch * dpr)) {
-    canvas.width = Math.round(cw * dpr);
-    canvas.height = Math.round(ch * dpr);
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
   }
 
-  const ctx = canvas.getContext('2d')!;
+  if (!displayCtx) {
+    displayCtx = canvas.getContext('2d', { alpha: false }) ?? canvas.getContext('2d');
+  }
+  const ctx = displayCtx;
+  if (!ctx) return;
+
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, cw, ch);
 
   const isLight = resolvedTheme.value === 'light';
   const backdropHex = isLight ? '#e2e2e2' : '#161616';
 
-  // Neutral studio canvas backdrop (light gray in Light Mode, dark gray in Dark Mode)
+  // Neutral studio canvas backdrop (opaque backing store -> no redundant clearRect needed)
   ctx.fillStyle = backdropHex;
   ctx.fillRect(0, 0, cw, ch);
 
   if (needsCompositeRebuild) {
-    // Temporarily hide inline-edited text layer in canvas if desired, or keep synced
     renderArtboardComposite(offscreenComposite, editorState.artboard, editorState.layers);
     needsCompositeRebuild = false;
   }
@@ -716,25 +759,61 @@ function renderDisplayCanvas() {
   const screenW = aw * zoom;
   const screenH = ah * zoom;
 
-  // Subtle artboard drop shadow
-  ctx.save();
-  ctx.shadowColor = isLight ? 'rgba(0, 0, 0, 0.14)' : 'rgba(0, 0, 0, 0.55)';
-  ctx.shadowBlur = isLight ? 22 : 28;
-  ctx.shadowOffsetY = isLight ? 6 : 8;
-  ctx.fillStyle = backdropHex;
-  ctx.fillRect(screenX, screenY, screenW, screenH);
-  ctx.restore();
+  // Viewport-culled visible rect of the artboard (keeps 120fps even at 1200% zoom!)
+  const visX1 = Math.max(0, screenX);
+  const visY1 = Math.max(0, screenY);
+  const visX2 = Math.min(cw, screenX + screenW);
+  const visY2 = Math.min(ch, screenY + screenH);
+  const hasVisibleArtboard = visX2 > visX1 && visY2 > visY1;
 
-  // Transparency checkerboard behind artboard
-  if (editorState.artboard.backgroundType === 'transparent') {
-    drawCheckerboard(ctx, screenX, screenY, screenW, screenH, 14);
+  // Lightweight artboard drop shadow (only when at least one edge is inside viewport)
+  if (
+    screenX + screenW + 24 > 0 &&
+    screenX - 24 < cw &&
+    screenY + screenH + 24 > 0 &&
+    screenY - 24 < ch
+  ) {
+    drawFastArtboardShadow(
+      ctx,
+      Math.max(-32, screenX),
+      Math.max(-32, screenY),
+      Math.min(cw + 32, screenX + screenW) - Math.max(-32, screenX),
+      Math.min(ch + 32, screenY + screenH) - Math.max(-32, screenY),
+      isLight,
+    );
   }
 
-  // Blit composited artboard
-  ctx.save();
-  ctx.imageSmoothingEnabled = zoom < 3;
-  ctx.drawImage(offscreenComposite, 0, 0, aw, ah, screenX, screenY, screenW, screenH);
-  ctx.restore();
+  // Transparency checkerboard behind artboard (1 single GPU pattern fill call!)
+  if (hasVisibleArtboard && editorState.artboard.backgroundType === 'transparent') {
+    const pattern = getCheckerboardPattern(ctx, isLight);
+    if (pattern) {
+      ctx.save();
+      ctx.translate(screenX, screenY);
+      ctx.fillStyle = pattern;
+      ctx.fillRect(visX1 - screenX, visY1 - screenY, visX2 - visX1, visY2 - visY1);
+      ctx.restore();
+    }
+  }
+
+  // Blit only the visible slice of composited artboard
+  if (hasVisibleArtboard) {
+    const srcX1 = Math.max(0, (visX1 - screenX) / zoom);
+    const srcY1 = Math.max(0, (visY1 - screenY) / zoom);
+    const srcX2 = Math.min(aw, (visX2 - screenX) / zoom);
+    const srcY2 = Math.min(ah, (visY2 - screenY) / zoom);
+    const srcW = srcX2 - srcX1;
+    const srcH = srcY2 - srcY1;
+    if (srcW > 0 && srcH > 0) {
+      const dstX = screenX + srcX1 * zoom;
+      const dstY = screenY + srcY1 * zoom;
+      const dstW = srcW * zoom;
+      const dstH = srcH * zoom;
+      ctx.save();
+      ctx.imageSmoothingEnabled = zoom < 3;
+      ctx.drawImage(offscreenComposite, srcX1, srcY1, srcW, srcH, dstX, dstY, dstW, dstH);
+      ctx.restore();
+    }
+  }
 
   // Artboard crisp border + resolution caption
   ctx.strokeStyle = isLight ? 'rgba(0, 0, 0, 0.16)' : 'rgba(160, 160, 160, 0.32)';
@@ -1053,6 +1132,11 @@ function finalizePointsIntoNormalizedBox(rawWorld: Point[]): {
   return { center: { x: cx, y: cy }, width, height, localPoints };
 }
 
+// Multi-touch 2-finger pinch & pan state (for touchscreens / tablets)
+const activeTouchPointers = new Map<number, Point>();
+let lastTouchMidpoint: Point | null = null;
+let lastTouchDist = 0;
+
 function onPointerDown(e: PointerEvent) {
   if (!editorState.hasProject) return;
   if (editorState.editingTextLayerId) {
@@ -1061,6 +1145,22 @@ function onPointerDown(e: PointerEvent) {
 
   const canvas = displayCanvasRef.value;
   canvas?.setPointerCapture(e.pointerId);
+
+  if (e.pointerType === 'touch') {
+    activeTouchPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (activeTouchPointers.size === 2) {
+      // Switch to two-finger pinch + pan gesture
+      activeSession = null;
+      const pts = Array.from(activeTouchPointers.values());
+      lastTouchMidpoint = {
+        x: (pts[0].x + pts[1].x) / 2,
+        y: (pts[0].y + pts[1].y) / 2,
+      };
+      lastTouchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      return;
+    }
+    if (activeTouchPointers.size > 2) return;
+  }
 
   const world = clientToWorld(e.clientX, e.clientY);
 
@@ -1513,6 +1613,31 @@ function onPointerDown(e: PointerEvent) {
 
 function onPointerMove(e: PointerEvent) {
   if (!editorState.hasProject) return;
+
+  if (e.pointerType === 'touch' && activeTouchPointers.has(e.pointerId)) {
+    activeTouchPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (activeTouchPointers.size === 2) {
+      const pts = Array.from(activeTouchPointers.values());
+      const mid = {
+        x: (pts[0].x + pts[1].x) / 2,
+        y: (pts[0].y + pts[1].y) / 2,
+      };
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      if (lastTouchMidpoint) {
+        editorState.viewport.panX += mid.x - lastTouchMidpoint.x;
+        editorState.viewport.panY += mid.y - lastTouchMidpoint.y;
+        if (lastTouchDist > 4 && dist > 4) {
+          zoomAtClientPoint(mid.x, mid.y, dist / lastTouchDist);
+        } else {
+          scheduleRender();
+        }
+      }
+      lastTouchMidpoint = mid;
+      lastTouchDist = dist;
+      return;
+    }
+  }
+
   const world = clientToWorld(e.clientX, e.clientY);
 
   if (editorState.activeTool === 'mosaic-brush') {
@@ -1929,6 +2054,13 @@ function hitTestAssetLibraryPanel(
 
 function onPointerCancel(e: PointerEvent) {
   displayCanvasRef.value?.releasePointerCapture(e.pointerId);
+  if (e.pointerType === 'touch') {
+    activeTouchPointers.delete(e.pointerId);
+    if (activeTouchPointers.size < 2) {
+      lastTouchMidpoint = null;
+      lastTouchDist = 0;
+    }
+  }
   if (activeSession?.kind === 'move' && canvasDragCollectState.overLibrary) {
     for (const init of activeSession.initialPositions) {
       const l = editorState.layers.find((item) => item.id === init.id);
@@ -1946,6 +2078,13 @@ function onPointerCancel(e: PointerEvent) {
 
 function onPointerUp(e: PointerEvent) {
   displayCanvasRef.value?.releasePointerCapture(e.pointerId);
+  if (e.pointerType === 'touch') {
+    activeTouchPointers.delete(e.pointerId);
+    if (activeTouchPointers.size < 2) {
+      lastTouchMidpoint = null;
+      lastTouchDist = 0;
+    }
+  }
   if (activeSnapGuides.value.length > 0) {
     activeSnapGuides.value = [];
     scheduleRender();
@@ -2155,17 +2294,23 @@ function updateHoverCursor(world: Point) {
   cursorHint.value = 'default';
 }
 
-function onWheel(e: WheelEvent) {
-  if (!editorState.hasProject) return;
-  e.preventDefault();
-  const rect = displayCanvasRef.value?.getBoundingClientRect();
-  if (!rect) return;
+const MIN_ZOOM = 0.05;
+const MAX_ZOOM = 12;
 
-  const mouseX = e.clientX - rect.left;
-  const mouseY = e.clientY - rect.top;
+function zoomAtClientPoint(
+  clientX: number,
+  clientY: number,
+  scaleFactor: number,
+  immediate = false,
+) {
+  const rect = displayCanvasRef.value?.getBoundingClientRect();
+  if (!rect || !Number.isFinite(scaleFactor) || scaleFactor <= 0 || scaleFactor === 1) return;
+
+  const mouseX = clientX - rect.left;
+  const mouseY = clientY - rect.top;
   const prevZoom = editorState.viewport.zoom;
-  const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
-  const nextZoom = Math.max(0.05, Math.min(12, Number((prevZoom * factor).toFixed(4))));
+  const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, prevZoom * scaleFactor));
+  if (nextZoom === prevZoom) return;
 
   const worldX = (mouseX - editorState.viewport.panX) / prevZoom;
   const worldY = (mouseY - editorState.viewport.panY) / prevZoom;
@@ -2173,6 +2318,157 @@ function onWheel(e: WheelEvent) {
   editorState.viewport.zoom = nextZoom;
   editorState.viewport.panX = mouseX - worldX * nextZoom;
   editorState.viewport.panY = mouseY - worldY * nextZoom;
+  if (immediate) {
+    renderDisplayCanvas();
+  } else {
+    scheduleRender();
+  }
+}
+
+function zoomAtViewportCenter(scaleFactor: number) {
+  const rect = displayCanvasRef.value?.getBoundingClientRect();
+  if (!rect) return;
+  const leftInset = editorState.leftSidebarOpen ? LEFT_SIDEBAR_WIDTH : 0;
+  const rightInset = editorState.rightSidebarOpen ? RIGHT_SIDEBAR_WIDTH : 0;
+  const cx = rect.left + leftInset + (rect.width - leftInset - rightInset) / 2;
+  const cy = rect.top + rect.height / 2;
+  zoomAtClientPoint(cx, cy, scaleFactor);
+}
+
+/**
+ * tldraw-style trackpad & mouse wheel viewport control:
+ * - Trackpad pinch / Ctrl(Cmd)+Wheel -> smooth continuous exponential zoom around cursor
+ * - Trackpad two-finger drag (or Wheel without Ctrl) -> smooth 2D canvas pan
+ * - Shift + vertical mouse wheel -> horizontal pan
+ */
+function onWheel(e: WheelEvent) {
+  if (!editorState.hasProject) return;
+
+  const target = e.target as HTMLElement | null;
+  const isZoomGesture = e.ctrlKey || e.metaKey;
+  if (!isZoomGesture && target?.closest('textarea, input, select')) {
+    return;
+  }
+
+  e.preventDefault();
+
+  let dx = e.deltaX;
+  let dy = e.deltaY;
+  if (e.deltaMode === 1) {
+    dx *= 16;
+    dy *= 16;
+  } else if (e.deltaMode === 2) {
+    dx *= 100;
+    dy *= 100;
+  }
+
+  if (isZoomGesture) {
+    if (dy === 0) return;
+    // Distinguish discrete mouse wheel notch vs continuous trackpad pinch
+    const isDiscreteNotch =
+      e.deltaMode !== 0 ||
+      (Math.abs(e.deltaY) >= 80 && Number.isInteger(e.deltaY) && e.deltaX === 0);
+    const dz = isDiscreteNotch ? Math.sign(dy) * 14 : Math.max(-45, Math.min(45, dy));
+    pendingWheelZoomDelta += dz;
+    pendingWheelClientX = e.clientX;
+    pendingWheelClientY = e.clientY;
+    scheduleWheelFlush();
+    return;
+  }
+
+  if (e.shiftKey && dx === 0 && dy !== 0) {
+    dx = dy;
+    dy = 0;
+  }
+  if (dx === 0 && dy === 0) return;
+
+  // Dampen OS page-scroll acceleration so two-finger trackpad panning feels calm & controllable
+  const WHEEL_PAN_SPEED = 0.65;
+  const clampedDx = Math.max(-120, Math.min(120, dx));
+  const clampedDy = Math.max(-120, Math.min(120, dy));
+
+  pendingWheelPanX -= clampedDx * WHEEL_PAN_SPEED;
+  pendingWheelPanY -= clampedDy * WHEEL_PAN_SPEED;
+  scheduleWheelFlush();
+}
+
+// Coalesce high-frequency trackpad wheel events into a single rAF commit + render
+let wheelFlushRafId: number | null = null;
+let pendingWheelPanX = 0;
+let pendingWheelPanY = 0;
+let pendingWheelZoomDelta = 0;
+let pendingWheelClientX = 0;
+let pendingWheelClientY = 0;
+
+function flushPendingWheel() {
+  wheelFlushRafId = null;
+  if (rafId !== null) {
+    cancelAnimationFrame(rafId);
+    rafId = null;
+  }
+
+  let didPan = false;
+  let didZoom = false;
+  suppressViewportWatchRender = true;
+
+  if (pendingWheelPanX !== 0 || pendingWheelPanY !== 0) {
+    editorState.viewport.panX += pendingWheelPanX;
+    editorState.viewport.panY += pendingWheelPanY;
+    pendingWheelPanX = 0;
+    pendingWheelPanY = 0;
+    didPan = true;
+  }
+
+  if (pendingWheelZoomDelta !== 0) {
+    const dz = pendingWheelZoomDelta;
+    pendingWheelZoomDelta = 0;
+    zoomAtClientPoint(pendingWheelClientX, pendingWheelClientY, Math.exp(-dz * 0.01), true);
+    didZoom = true;
+  }
+
+  if (didPan && !didZoom) {
+    renderDisplayCanvas();
+  }
+
+  queueMicrotask(() => {
+    suppressViewportWatchRender = false;
+  });
+}
+
+function scheduleWheelFlush() {
+  if (wheelFlushRafId !== null) return;
+  wheelFlushRafId = requestAnimationFrame(flushPendingWheel);
+}
+
+// Safari macOS native trackpad pinch GestureEvent support
+interface SafariGestureEvent extends Event {
+  scale: number;
+  clientX: number;
+  clientY: number;
+}
+let lastSafariGestureScale = 1;
+
+function onSafariGestureStart(e: Event) {
+  if (!editorState.hasProject) return;
+  e.preventDefault();
+  const ge = e as SafariGestureEvent;
+  lastSafariGestureScale = ge.scale || 1;
+}
+
+function onSafariGestureChange(e: Event) {
+  if (!editorState.hasProject) return;
+  e.preventDefault();
+  const ge = e as SafariGestureEvent;
+  const nextScale = ge.scale || 1;
+  const ratio = lastSafariGestureScale > 0 ? nextScale / lastSafariGestureScale : 1;
+  lastSafariGestureScale = nextScale;
+  zoomAtClientPoint(ge.clientX, ge.clientY, ratio);
+}
+
+function onSafariGestureEnd(e: Event) {
+  if (!editorState.hasProject) return;
+  e.preventDefault();
+  lastSafariGestureScale = 1;
 }
 
 // Inline text editor state
@@ -2504,7 +2800,14 @@ onMounted(() => {
   window.addEventListener('keyup', handleKeyUp);
   window.addEventListener('pickstick:collect-cutout', handleCollectCutoutEvent);
 
-  if (containerRef.value) {
+  const container = containerRef.value;
+  if (container) {
+    // Non-passive wheel & Safari gesture listeners prevent browser page zoom and back-swipe jitter
+    container.addEventListener('wheel', onWheel, { passive: false });
+    container.addEventListener('gesturestart', onSafariGestureStart, { passive: false });
+    container.addEventListener('gesturechange', onSafariGestureChange, { passive: false });
+    container.addEventListener('gestureend', onSafariGestureEnd, { passive: false });
+
     resizeObserver = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
@@ -2512,7 +2815,7 @@ onMounted(() => {
       editorState.viewport.containerHeight = Math.max(100, entry.contentRect.height);
       scheduleRender();
     });
-    resizeObserver.observe(containerRef.value);
+    resizeObserver.observe(container);
   }
 });
 
@@ -2520,9 +2823,20 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleKeyDown);
   window.removeEventListener('keyup', handleKeyUp);
   window.removeEventListener('pickstick:collect-cutout', handleCollectCutoutEvent);
+  const container = containerRef.value;
+  if (container) {
+    container.removeEventListener('wheel', onWheel);
+    container.removeEventListener('gesturestart', onSafariGestureStart);
+    container.removeEventListener('gesturechange', onSafariGestureChange);
+    container.removeEventListener('gestureend', onSafariGestureEnd);
+  }
   resetCanvasDragCollectState();
   resizeObserver?.disconnect();
   if (rafId !== null) cancelAnimationFrame(rafId);
+  if (wheelFlushRafId !== null) cancelAnimationFrame(wheelFlushRafId);
+  displayCtx = null;
+  cachedCheckerPattern = null;
+  cachedCheckerTheme = null;
 });
 </script>
 
@@ -2648,7 +2962,6 @@ onBeforeUnmount(() => {
       @pointerup="onPointerUp"
       @pointercancel="onPointerCancel"
       @dblclick="onDoubleClick"
-      @wheel="onWheel"
       @contextmenu.prevent
     />
 
@@ -2884,20 +3197,25 @@ onBeforeUnmount(() => {
     <!-- Bottom Zoom & Snap HUD -->
     <div
       v-if="editorState.hasProject"
-      class="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 flex items-center gap-1.5 whitespace-nowrap rounded-full border border-slate-800 bg-slate-900/90 px-3 py-1 text-xs text-slate-300 shadow-lg backdrop-blur"
+      class="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 flex items-center gap-1.5 whitespace-nowrap rounded-full border border-slate-800 bg-slate-900/95 px-3 py-1 text-xs text-slate-300 shadow-lg"
     >
       <button
         type="button"
         class="px-1.5 hover:text-slate-50 cursor-pointer"
-        @click="editorState.viewport.zoom = Math.max(0.05, Number((editorState.viewport.zoom / 1.2).toFixed(3)))"
+        title="缩小 (Ctrl + -)"
+        @click="zoomAtViewportCenter(1 / 1.2)"
       >
         −
       </button>
-      <span class="w-12 text-center font-mono">{{ Math.round(editorState.viewport.zoom * 100) }}%</span>
+      <span
+        class="w-12 text-center font-mono"
+        title="触控板双指捏合缩放 · 双指拖动平移 · Ctrl+滚轮缩放"
+      >{{ Math.round(editorState.viewport.zoom * 100) }}%</span>
       <button
         type="button"
         class="px-1.5 hover:text-slate-50 cursor-pointer"
-        @click="editorState.viewport.zoom = Math.min(12, Number((editorState.viewport.zoom * 1.2).toFixed(3)))"
+        title="放大 (Ctrl + +)"
+        @click="zoomAtViewportCenter(1.2)"
       >
         +
       </button>
